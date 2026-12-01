@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(keel)
+find_dependency(keel_compress)
+
+include("${CMAKE_CURRENT_LIST_DIR}/keel_hdf5Targets.cmake")
+if(NOT TARGET keel::hdf5 AND TARGET keel::keel_hdf5)
+    add_library(keel::hdf5 ALIAS keel::keel_hdf5)
+endif()
+check_required_components(keel_hdf5)
