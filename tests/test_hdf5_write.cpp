@@ -562,6 +562,98 @@ void test_modify_matlab_file_in_place(keel::StringRef m2_dir, keel::StringRef ou
     }
 }
 
+void test_simd_shuffle_deflate_and_lz4_roundtrips() {
+    using namespace keel::hdf5;
+
+    auto ms = keel::make_unique<MemoryStore>();
+    auto fc = File::create_in_store(keel::move(ms));
+    CHECK(fc.is_ok());
+    File f = keel::move(fc.value());
+
+    // Odd element count 259 (> 16 * 16 = 256) exercises full Highway SIMD loops + scalar tail for 2B, 4B, and 8B!
+    const keel::u64 n = 259u;
+    const keel::u64 cdim = 131u; // Also exercises odd non-power-of-two chunk sizes (131 > 64 & > 16)!
+    auto sp = Dataspace::simple(keel::ArrayRef<const keel::u64>(&n, 1u));
+    CHECK(sp.is_ok());
+
+    DatasetCreateProps dcpl_u16{};
+    dcpl_u16.set_chunk(keel::ArrayRef<const keel::u64>(&cdim, 1u));
+    dcpl_u16.filters.add_shuffle();
+    dcpl_u16.filters.add_deflate(6u);
+    dcpl_u16.filters.add_fletcher32();
+
+    keel::Array<keel::u16> u16_in;
+    u16_in.resize(keel::as<keel::usize>(n));
+    for (keel::usize i = 0u; i < u16_in.size(); ++i) {
+        u16_in[i] = keel::as<keel::u16>((i * 257u + 19u) & 0xFFFFu);
+    }
+    auto ds_u16 = f.create_dataset("/simd_u16", Datatype::uint16(), *sp, {}, dcpl_u16);
+    CHECK(ds_u16.is_ok());
+    CHECK(ds_u16->write_all(Datatype::uint16(),
+                            keel::ByteRef(reinterpret_cast<const keel::u8*>(u16_in.data()), u16_in.size() * 2u))
+              .is_ok());
+
+    DatasetCreateProps dcpl_i32{};
+    dcpl_i32.set_chunk(keel::ArrayRef<const keel::u64>(&cdim, 1u));
+    dcpl_i32.filters.add_shuffle();
+    dcpl_i32.filters.add_deflate(5u);
+
+    keel::Array<keel::i32> i32_in;
+    i32_in.resize(keel::as<keel::usize>(n));
+    for (keel::usize i = 0u; i < i32_in.size(); ++i) {
+        i32_in[i] = keel::as<keel::i32>(i * 0x01020304u ^ 0x5A3C96E1u);
+    }
+    auto ds_i32 = f.create_dataset("/simd_i32", Datatype::int32(), *sp, {}, dcpl_i32);
+    CHECK(ds_i32.is_ok());
+    CHECK(ds_i32->write_all(Datatype::int32(),
+                            keel::ByteRef(reinterpret_cast<const keel::u8*>(i32_in.data()), i32_in.size() * 4u))
+              .is_ok());
+
+    DatasetCreateProps dcpl_f64{};
+    dcpl_f64.set_chunk(keel::ArrayRef<const keel::u64>(&cdim, 1u));
+    dcpl_f64.filters.add_shuffle();
+    dcpl_f64.filters.add_deflate(6u);
+    dcpl_f64.filters.add_fletcher32();
+
+    DatasetCreateProps dcpl_lz4{};
+    dcpl_lz4.set_chunk(keel::ArrayRef<const keel::u64>(&cdim, 1u));
+    dcpl_lz4.filters.add_shuffle();
+    dcpl_lz4.filters.add_lz4();
+
+    keel::Array<keel::f64> f64_in;
+    f64_in.resize(keel::as<keel::usize>(n));
+    for (keel::usize i = 0u; i < f64_in.size(); ++i) {
+        f64_in[i] = keel::as<keel::f64>(i) * 0.125 - 42.375;
+    }
+    auto ds_f64 = f.create_dataset("/simd_f64", Datatype::float64(), *sp, {}, dcpl_f64);
+    CHECK(ds_f64.is_ok());
+    CHECK(ds_f64->write_all(Datatype::float64(),
+                            keel::ByteRef(reinterpret_cast<const keel::u8*>(f64_in.data()), f64_in.size() * 8u))
+              .is_ok());
+
+    auto ds_lz4 = f.create_dataset("/simd_lz4_f64", Datatype::float64(), *sp, {}, dcpl_lz4);
+    CHECK(ds_lz4.is_ok());
+    CHECK(ds_lz4->write_all(Datatype::float64(),
+                            keel::ByteRef(reinterpret_cast<const keel::u8*>(f64_in.data()), f64_in.size() * 8u))
+              .is_ok());
+
+    auto u16_out = ds_u16->read_all(Datatype::uint16());
+    CHECK(u16_out.is_ok() && u16_out->size() == u16_in.size() * 2u);
+    CHECK(keel::mem_eq(u16_out->data(), u16_in.data(), u16_in.size() * 2u));
+
+    auto i32_out = ds_i32->read_all(Datatype::int32());
+    CHECK(i32_out.is_ok() && i32_out->size() == i32_in.size() * 4u);
+    CHECK(keel::mem_eq(i32_out->data(), i32_in.data(), i32_in.size() * 4u));
+
+    auto f64_out = ds_f64->read_all(Datatype::float64());
+    CHECK(f64_out.is_ok() && f64_out->size() == f64_in.size() * 8u);
+    CHECK(keel::mem_eq(f64_out->data(), f64_in.data(), f64_in.size() * 8u));
+
+    auto lz4_out = ds_lz4->read_all(Datatype::float64());
+    CHECK(lz4_out.is_ok() && lz4_out->size() == f64_in.size() * 8u);
+    CHECK(keel::mem_eq(lz4_out->data(), f64_in.data(), f64_in.size() * 8u));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -579,6 +671,7 @@ int main(int argc, char** argv) {
     test_earliest_v0_and_userblock(out_dir);
     test_v3_layout_v4_set_extent_rmw_and_vds(out_dir);
     test_modify_matlab_file_in_place(m2_dir, out_dir);
+    test_simd_shuffle_deflate_and_lz4_roundtrips();
 
     if (g_failures != 0) {
         keel::println("test_hdf5_write FAILED with {} error(s).", g_failures);

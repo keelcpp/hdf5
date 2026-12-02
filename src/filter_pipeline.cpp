@@ -2,6 +2,7 @@
 
 #include "internal/binary_io.h"
 #include "internal/checksum.h"
+#include "internal/hdf5_simd.h"
 #include "keel/arena.h"
 #include "keel/compress.h"
 #include "keel/math.h"
@@ -87,28 +88,58 @@ private:
 };
 
 // ============================================================================
-// Filter 2: Shuffle (byte transpose / untranspose)
+// Filter 2: Shuffle (byte transpose / untranspose, Highway SIMD for 2/4/8B)
 // ============================================================================
 
-[[nodiscard]] Array<u8> shuffle_forward(ByteRef src, u32 elem_bytes, Allocator* alloc) {
-    Array<u8> dst(alloc);
-    dst.resize(src.size());
+} // namespace
+
+void shuffle_forward_scalar(ByteRef src, u32 elem_bytes, u8* dst) noexcept {
     if (elem_bytes <= 1u || src.size() < as<usize>(elem_bytes)) {
-        if (!src.empty()) mem_copy(dst.data(), src.data(), src.size());
-        return dst;
+        if (!src.empty()) mem_copy(dst, src.data(), src.size());
+        return;
     }
     const usize s = as<usize>(elem_bytes);
     const usize numel = src.size() / s;
     const usize main_bytes = numel * s;
     for (usize b = 0u; b < s; ++b) {
-        u8* dp = dst.data() + b * numel;
+        u8* dp = dst + b * numel;
         const u8* sp = src.data() + b;
         for (usize i = 0u; i < numel; ++i) {
             dp[i] = sp[i * s];
         }
     }
     if (main_bytes < src.size()) {
-        mem_copy(dst.data() + main_bytes, src.data() + main_bytes, src.size() - main_bytes);
+        mem_copy(dst + main_bytes, src.data() + main_bytes, src.size() - main_bytes);
+    }
+}
+
+void shuffle_reverse_scalar(ByteRef src, u32 elem_bytes, u8* dst) noexcept {
+    if (elem_bytes <= 1u || src.size() < as<usize>(elem_bytes)) {
+        if (!src.empty()) mem_copy(dst, src.data(), src.size());
+        return;
+    }
+    const usize s = as<usize>(elem_bytes);
+    const usize numel = src.size() / s;
+    const usize main_bytes = numel * s;
+    for (usize b = 0u; b < s; ++b) {
+        const u8* sp = src.data() + b * numel;
+        u8* dp = dst + b;
+        for (usize i = 0u; i < numel; ++i) {
+            dp[i * s] = sp[i];
+        }
+    }
+    if (main_bytes < src.size()) {
+        mem_copy(dst + main_bytes, src.data() + main_bytes, src.size() - main_bytes);
+    }
+}
+
+namespace {
+
+[[nodiscard]] Array<u8> shuffle_forward(ByteRef src, u32 elem_bytes, Allocator* alloc) {
+    Array<u8> dst(alloc);
+    dst.resize(src.size());
+    if (!src.empty()) {
+        shuffle_forward_simd(src, elem_bytes, dst.data());
     }
     return dst;
 }
@@ -116,22 +147,8 @@ private:
 [[nodiscard]] Array<u8> shuffle_reverse(ByteRef src, u32 elem_bytes, Allocator* alloc) {
     Array<u8> dst(alloc);
     dst.resize(src.size());
-    if (elem_bytes <= 1u || src.size() < as<usize>(elem_bytes)) {
-        if (!src.empty()) mem_copy(dst.data(), src.data(), src.size());
-        return dst;
-    }
-    const usize s = as<usize>(elem_bytes);
-    const usize numel = src.size() / s;
-    const usize main_bytes = numel * s;
-    for (usize b = 0u; b < s; ++b) {
-        const u8* sp = src.data() + b * numel;
-        u8* dp = dst.data() + b;
-        for (usize i = 0u; i < numel; ++i) {
-            dp[i * s] = sp[i];
-        }
-    }
-    if (main_bytes < src.size()) {
-        mem_copy(dst.data() + main_bytes, src.data() + main_bytes, src.size() - main_bytes);
+    if (!src.empty()) {
+        shuffle_reverse_simd(src, elem_bytes, dst.data());
     }
     return dst;
 }
@@ -816,11 +833,11 @@ Result<Array<u8>> apply_filters_decode(const FilterPipeline& pl, u32 filter_mask
                                        usize expected_uncompressed_bytes, const FileAccessProps& fapl,
                                        Allocator* alloc) {
     Allocator* a = resolve_alloc(alloc);
-    Array<u8> cur(a);
-    cur.resize(raw_chunk.size());
-    if (!raw_chunk.empty()) mem_copy(cur.data(), raw_chunk.data(), raw_chunk.size());
-
     if (pl.filters.size() > 32u) return Error{ErrorCode::InvalidData, 0};
+
+    Array<u8> cur(a);
+    ByteRef active_view = raw_chunk;
+    bool cur_owned = false;
 
     for (usize rev = pl.filters.size(); rev > 0u; --rev) {
         const usize idx = rev - 1u;
@@ -828,16 +845,51 @@ Result<Array<u8>> apply_filters_decode(const FilterPipeline& pl, u32 filter_mask
             continue; // Filter was skipped when this chunk was written
         }
         const FilterSpec& f = pl.filters[idx];
-        const ByteRef in_ref = cur.as_ref();
+        const ByteRef in_ref = cur_owned ? cur.as_ref() : active_view;
 
         if (f.id == FilterId::kDeflate) {
-            compress::InflateOptions iopts{};
-            iopts.expected_size_hint = expected_uncompressed_bytes;
-            iopts.max_output_bytes = fapl.max_decompress_bytes;
-            KEEL_TRY_ASSIGN(cur, compress::zlib_decompress(in_ref, iopts, a));
+            // Check whether all remaining active filters at indices < idx preserve byte length (e.g., Shuffle).
+            bool exact_dst_known = (expected_uncompressed_bytes > 0u) &&
+                                   (fapl.max_decompress_bytes == 0u ||
+                                    expected_uncompressed_bytes <= fapl.max_decompress_bytes);
+            if (exact_dst_known) {
+                for (usize rem = 0u; rem < idx; ++rem) {
+                    if ((filter_mask & (1u << as<u32>(rem))) != 0u) continue;
+                    if (pl.filters[rem].id != FilterId::kShuffle) {
+                        exact_dst_known = false;
+                        break;
+                    }
+                }
+            }
+            if (exact_dst_known) {
+                Array<u8> dec(a);
+                dec.resize(expected_uncompressed_bytes);
+                ArenaTemp scratch = get_scratch(a);
+                auto dres = compress::zlib_decompress_into(in_ref, dec.as_mut_ref(), scratch.allocator());
+                if (dres.is_ok()) {
+                    dec.resize(*dres);
+                    cur = keel::move(dec);
+                    cur_owned = true;
+                } else if (dres.error().code == ErrorCode::OutOfRange && expected_uncompressed_bytes > 0u) {
+                    compress::InflateOptions iopts{};
+                    iopts.expected_size_hint = expected_uncompressed_bytes;
+                    iopts.max_output_bytes = fapl.max_decompress_bytes;
+                    KEEL_TRY_ASSIGN(cur, compress::zlib_decompress(in_ref, iopts, a));
+                    cur_owned = true;
+                } else {
+                    return dres.error();
+                }
+            } else {
+                compress::InflateOptions iopts{};
+                iopts.expected_size_hint = expected_uncompressed_bytes;
+                iopts.max_output_bytes = fapl.max_decompress_bytes;
+                KEEL_TRY_ASSIGN(cur, compress::zlib_decompress(in_ref, iopts, a));
+                cur_owned = true;
+            }
         } else if (f.id == FilterId::kShuffle) {
             const u32 elem_sz = f.cd_values.empty() ? 1u : f.cd_values[0];
             cur = shuffle_reverse(in_ref, elem_sz, a);
+            cur_owned = true;
         } else if (f.id == FilterId::kFletcher32) {
             if (in_ref.size() < 4u) return Error{ErrorCode::InvalidData, 0};
             const usize payload_len = in_ref.size() - 4u;
@@ -846,13 +898,20 @@ Result<Array<u8>> apply_filters_decode(const FilterPipeline& pl, u32 filter_mask
             if (fletcher32_hdf5(payload) != stored && fletcher32_hdf5_legacy_le(payload) != stored) {
                 return Error{ErrorCode::VerificationFailed, 0};
             }
-            cur.resize(payload_len);
+            if (cur_owned) {
+                cur.resize(payload_len);
+            } else {
+                active_view = payload;
+            }
         } else if (f.id == FilterId::kNBit) {
             KEEL_TRY_ASSIGN(cur, nbit_reverse(in_ref, f.cd_values.as_ref(), fapl.max_decompress_bytes, a));
+            cur_owned = true;
         } else if (f.id == FilterId::kScaleOffset) {
             KEEL_TRY_ASSIGN(cur, scaleoffset_reverse(in_ref, f.cd_values.as_ref(), fapl.max_decompress_bytes, a));
+            cur_owned = true;
         } else if (f.id == FilterId::kLz4) {
             KEEL_TRY_ASSIGN(cur, hdf5_lz4_reverse(in_ref, fapl.max_decompress_bytes, a));
+            cur_owned = true;
         } else {
             bool handled = false;
             if (fapl.filter_registry) {
@@ -860,6 +919,7 @@ Result<Array<u8>> apply_filters_decode(const FilterPipeline& pl, u32 filter_mask
                 for (usize k = 0u; k < entries.size(); ++k) {
                     if (entries[k].id == f.id) {
                         KEEL_TRY_ASSIGN(cur, entries[k].fn(true, f.flags, f.cd_values.as_ref(), in_ref, a));
+                        cur_owned = true;
                         handled = true;
                         break;
                     }
@@ -871,6 +931,10 @@ Result<Array<u8>> apply_filters_decode(const FilterPipeline& pl, u32 filter_mask
         }
     }
 
+    if (!cur_owned) {
+        cur.resize(active_view.size());
+        if (!active_view.empty()) mem_copy(cur.data(), active_view.data(), active_view.size());
+    }
     if (expected_uncompressed_bytes > 0u && cur.size() != expected_uncompressed_bytes) {
         return Error{ErrorCode::InvalidData, 0};
     }

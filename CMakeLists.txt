@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
-project(keel_hdf5 VERSION 1.0.0 LANGUAGES CXX)
+project(keel_hdf5 VERSION 1.1.0 LANGUAGES CXX)
 
+option(KEEL_HDF5_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in keel_hdf5" ON)
 option(KEEL_HDF5_NO_EXCEPTIONS_RTTI "Compile keel_hdf5 without C++ exceptions and RTTI" OFF)
 option(KEEL_HDF5_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in keel_hdf5" ${PROJECT_IS_TOP_LEVEL})
 option(KEEL_HDF5_BUILD_TESTS "Build keel_hdf5 unit tests and header purity checks" ${PROJECT_IS_TOP_LEVEL})
@@ -20,7 +21,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        1ab4765c8c79f29ee2e705061829ead5deb243df
+        GIT_TAG        957e5604f953a3178a14466bae487d35ca5d6b47
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -42,12 +43,53 @@ if(NOT TARGET keel::compress)
     FetchContent_Declare(
         keel_compress
         GIT_REPOSITORY https://github.com/keelcpp/compress.git
-        GIT_TAG        b80efc94df345f1cd076358e970b770e6074c06d
+        GIT_TAG        019fd2658015972ffdfa613fc220fcdfe1fba0d8
     )
     FetchContent_MakeAvailable(keel_compress)
 endif()
 
-add_library(keel_hdf5 STATIC
+if(KEEL_HDF5_WITH_HIGHWAY)
+    if(NOT TARGET hwy)
+        find_package(hwy QUIET CONFIG)
+        if(TARGET hwy::hwy AND NOT TARGET hwy)
+            add_library(hwy ALIAS hwy::hwy)
+        endif()
+    endif()
+    if(NOT TARGET hwy)
+        include(FetchContent)
+        if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_HIGHWAY)
+            foreach(_hwy_cand
+                "${CMAKE_CURRENT_SOURCE_DIR}/../compress/build/_deps/highway-src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../image/build/_deps/highway-src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../fft/build/_deps/highway-src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../linalg/build/_deps/highway-src"
+            )
+                if(EXISTS "${_hwy_cand}/CMakeLists.txt")
+                    set(FETCHCONTENT_SOURCE_DIR_HIGHWAY "${_hwy_cand}" CACHE PATH "Local Highway checkout")
+                    break()
+                endif()
+            endforeach()
+        endif()
+        set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
+        set(_keel_hdf5_saved_warn_deprecated "${CMAKE_WARN_DEPRECATED}")
+        set(CMAKE_WARN_DEPRECATED OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            highway
+            GIT_REPOSITORY https://github.com/google/highway.git
+            GIT_TAG        1.2.0
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(highway)
+        if(DEFINED _keel_hdf5_saved_warn_deprecated AND NOT "${_keel_hdf5_saved_warn_deprecated}" STREQUAL "")
+            set(CMAKE_WARN_DEPRECATED "${_keel_hdf5_saved_warn_deprecated}" CACHE BOOL "" FORCE)
+        endif()
+    endif()
+endif()
+
+set(KEEL_HDF5_SOURCES
     src/checksum.cpp
     src/storage.cpp
     src/datatype.cpp
@@ -71,12 +113,26 @@ add_library(keel_hdf5 STATIC
     src/attribute.cpp
     src/reference.cpp
 )
+if(KEEL_HDF5_WITH_HIGHWAY)
+    list(APPEND KEEL_HDF5_SOURCES src/hdf5_highway.cpp)
+    set_source_files_properties(src/hdf5_highway.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+endif()
+
+add_library(keel_hdf5 STATIC ${KEEL_HDF5_SOURCES})
 add_library(keel::hdf5 ALIAS keel_hdf5)
 
 target_link_libraries(keel_hdf5
     PUBLIC keel::keel
     PRIVATE keel::compress
 )
+if(KEEL_HDF5_WITH_HIGHWAY)
+    target_link_libraries(keel_hdf5 PRIVATE hwy)
+    target_compile_definitions(keel_hdf5 PRIVATE KEEL_HDF5_WITH_HIGHWAY=1)
+    get_target_property(_keel_hdf5_hwy_inc hwy INTERFACE_INCLUDE_DIRECTORIES)
+    if(_keel_hdf5_hwy_inc)
+        target_include_directories(keel_hdf5 SYSTEM PRIVATE ${_keel_hdf5_hwy_inc})
+    endif()
+endif()
 
 target_compile_features(keel_hdf5 PUBLIC cxx_std_20)
 set_target_properties(keel_hdf5 PROPERTIES
@@ -122,6 +178,7 @@ keel_enforce_guidelines(keel_hdf5
     ALLOW_STDEXCEPT OFF
     HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
     SCAN_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    ALLOWED_ANGLE_PREFIXES "hwy/"
     STANDALONE_HEADERS ${KEEL_HDF5_BUILD_TESTS}
     TEST_NAME test_guidelines_headers
     WARNINGS ON
