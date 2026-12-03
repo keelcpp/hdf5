@@ -123,31 +123,37 @@ struct DatasetAccessProps {
 };
 
 struct DatasetTransferProps {
-    usize max_temp_buffer_bytes = 16ULL * 1024ULL * 1024ULL;
+    usize max_temp_buffer_bytes = 0u; // 0 = unlimited
 };
 
 struct AttributeCreateProps {
     CharEncoding char_encoding = CharEncoding::Utf8;
 };
 
-// Configuration for O(1) deterministic continuous streaming datasets (`DatasetStreamWriter` + Layout v4 `ExtensibleArray`).
-// Frame dimensions specify the fixed inner dimensions per record (`{1024, 1024}` -> dataset shape `{0, 1024, 1024}`
-// with `max_dims = {kUnlimitedDim, 1024, 1024}`; empty `frame_dims` -> 1D stream `{0}` with `max_dims = {kUnlimitedDim}`).
+// General-purpose configuration for deterministic O(1) continuous append datasets (`DatasetStreamWriter` + Layout v4
+// `ExtensibleArray`). Each appended record is one `(rank - 1)`-dimensional slice along unlimited dimension `0`:
+//   - empty `slice_dims` -> 1D dataset `{0}` with `max_dims = {kUnlimitedDim}` (scalars, timestamps, Compound structs)
+//   - `{C}`              -> 2D dataset `{0, C}` with `max_dims = {kUnlimitedDim, C}` (multi-channel signals, spectra)
+//   - `{D1, D2, ...}`    -> ND dataset `{0, D1, D2, ...}` with `max_dims = {kUnlimitedDim, D1, D2, ...}` (tensors, images, volumes)
+// If `chunk_dims` is left empty, chunks default to `{records_per_chunk, slice_dims...}` (untiled zero-copy fast path);
+// otherwise `chunk_dims` (`size() == 1 + slice_dims.size()`) specifies arbitrary N-D chunk tiling.
 struct StreamDatasetSpec {
-    SmallArray<u64, 4> frame_dims;
-    u64 frames_per_chunk = 1u;
+    SmallArray<u64, 4> slice_dims;
+    SmallArray<u64, 4> chunk_dims;
+    u64 records_per_chunk = 1u;
     FilterPipeline filters;
     Array<u8> fill_value;
     bool has_explicit_fill_value = false;
     u64 prealloc_window_bytes = 0u;   // Rolling OS file preallocation step; 0 = inherit `FileAccessProps::prealloc_window_bytes`
-    u64 checkpoint_every_chunks = 0u; // 0 = manual `checkpoint()`/`flush()`/`close()`; >0 = automatic SWMR checkpoint every N chunks
+    u64 checkpoint_every_chunks = 0u; // 0 = manual `checkpoint()`/`flush()`/`close()`; >0 = automatic SWMR checkpoint every N chunk-rows
 
     StreamDatasetSpec() noexcept = default;
     explicit StreamDatasetSpec(Allocator* alloc) noexcept
-        : frame_dims(alloc), filters(alloc), fill_value(alloc) {}
+        : slice_dims(alloc), chunk_dims(alloc), filters(alloc), fill_value(alloc) {}
 
     [[nodiscard]] StreamDatasetSpec clone(Allocator* alloc = nullptr) const;
-    void set_frame_dims(ArrayRef<u64> dims);
+    void set_slice_dims(ArrayRef<u64> dims);
+    void set_chunk_dims(ArrayRef<u64> dims);
     void set_fill_value_bytes(ByteRef raw_val);
 };
 

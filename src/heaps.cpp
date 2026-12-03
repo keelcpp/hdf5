@@ -45,11 +45,16 @@ Result<LocalHeap> read_local_heap(const ByteReader& reader, const Superblock& sb
     KEEL_TRY_ASSIGN(lh.free_list_head_offset, cur.read_len(sb.sizeof_size));
     KEEL_TRY_ASSIGN(lh.data_segment_addr, cur.read_addr(sb.sizeof_addr));
 
-    if (lh.data_segment_size > as<u64>(max_bytes)) {
+    if (max_bytes > 0u && lh.data_segment_size > as<u64>(max_bytes)) {
         return Error{ErrorCode::OutOfRange, 0};
     }
     if (lh.data_segment_size > 0u) {
         KEEL_TRY_ASSIGN(const u64 seg_file_off, sb.to_file_offset(lh.data_segment_addr));
+        const u64 rsize = reader.size();
+        if (seg_file_off > rsize || lh.data_segment_size > rsize - seg_file_off ||
+            lh.data_segment_size > as<u64>(Limits<usize>::kMax)) {
+            return Error{ErrorCode::EndOfFile, 0};
+        }
         lh.data.resize(as<usize>(lh.data_segment_size));
         KEEL_TRY(reader.read_exact(seg_file_off, lh.data.as_mut_ref()));
     }
@@ -89,8 +94,14 @@ Result<GlobalHeapCollection> read_global_heap_collection(const ByteReader& reade
     col.collection_addr = col_addr;
     KEEL_TRY_ASSIGN(col.collection_size, hcur.read_len(sb.sizeof_size));
 
-    if (col.collection_size < as<u64>(hdr_len) || col.collection_size > as<u64>(max_bytes)) {
+    if (col.collection_size < as<u64>(hdr_len) ||
+        (max_bytes > 0u && col.collection_size > as<u64>(max_bytes))) {
         return Error{ErrorCode::OutOfRange, 0};
+    }
+    const u64 rsize = reader.size();
+    if (file_off > rsize || col.collection_size > rsize - file_off ||
+        col.collection_size > as<u64>(Limits<usize>::kMax)) {
+        return Error{ErrorCode::EndOfFile, 0};
     }
 
     const usize body_len = as<usize>(col.collection_size) - hdr_len;
@@ -364,7 +375,10 @@ Result<Array<u8>> FractalHeap::read_object(const ByteReader& reader, const Super
         BinaryCursor id_cur(heap_id, 1u);
         KEEL_TRY_ASSIGN(const u64 obj_heap_off, id_cur.read_uint_le(off_w));
         KEEL_TRY_ASSIGN(const u64 obj_len64, id_cur.read_uint_le(len_w));
-        if (obj_len64 > fapl.max_decompress_bytes) return Error{ErrorCode::OutOfRange, 0};
+        if ((fapl.max_decompress_bytes > 0u && obj_len64 > as<u64>(fapl.max_decompress_bytes)) ||
+            obj_len64 > as<u64>(Limits<usize>::kMax)) {
+            return Error{ErrorCode::OutOfRange, 0};
+        }
 
         ArenaTemp scratch = get_scratch(a);
         DirectBlockLoc loc{};
@@ -385,9 +399,17 @@ Result<Array<u8>> FractalHeap::read_object(const ByteReader& reader, const Super
         const Array<u8>* dblk = dblock_cache.get(loc.block_heap_offset);
         if (!dblk) {
             KEEL_TRY_ASSIGN(const u64 db_file_off, sb.to_file_offset(loc.addr));
+            const u64 rsize = reader.size();
             Array<u8> decoded_blk(dblock_cache.allocator());
             if (io_filter_len > 0u) {
-                if (loc.filtered_size > fapl.max_decompress_bytes + 1024u) return Error{ErrorCode::OutOfRange, 0};
+                if (db_file_off > rsize || loc.filtered_size > rsize - db_file_off ||
+                    loc.filtered_size > as<u64>(Limits<usize>::kMax)) {
+                    return Error{ErrorCode::EndOfFile, 0};
+                }
+                if ((fapl.max_decompress_bytes > 0u && loc.block_size > as<u64>(fapl.max_decompress_bytes)) ||
+                    loc.block_size > as<u64>(Limits<usize>::kMax)) {
+                    return Error{ErrorCode::OutOfRange, 0};
+                }
                 Array<u8> raw_comp(scratch.allocator());
                 raw_comp.resize(as<usize>(loc.filtered_size));
                 KEEL_TRY(reader.read_exact(db_file_off, raw_comp.as_mut_ref()));
@@ -395,7 +417,13 @@ Result<Array<u8>> FractalHeap::read_object(const ByteReader& reader, const Super
                                 apply_filters_decode(io_filters, loc.filter_mask, raw_comp.as_ref(),
                                                      as<usize>(loc.block_size), fapl, dblock_cache.allocator()));
             } else {
-                if (loc.block_size > fapl.max_decompress_bytes) return Error{ErrorCode::OutOfRange, 0};
+                if (db_file_off > rsize || loc.block_size > rsize - db_file_off ||
+                    loc.block_size > as<u64>(Limits<usize>::kMax)) {
+                    return Error{ErrorCode::EndOfFile, 0};
+                }
+                if (fapl.max_decompress_bytes > 0u && loc.block_size > as<u64>(fapl.max_decompress_bytes)) {
+                    return Error{ErrorCode::OutOfRange, 0};
+                }
                 decoded_blk.resize(as<usize>(loc.block_size));
                 KEEL_TRY(reader.read_exact(db_file_off, decoded_blk.as_mut_ref()));
             }
@@ -439,14 +467,25 @@ Result<Array<u8>> FractalHeap::read_object(const ByteReader& reader, const Super
             // Directly accessed huge object: [sizeof_addr addr][sizeof_size length]...
             KEEL_TRY_ASSIGN(const Addr h_addr, id_cur.read_addr(sb.sizeof_addr));
             KEEL_TRY_ASSIGN(const u64 h_len, id_cur.read_len(sb.sizeof_size));
-            if (h_len > fapl.max_decompress_bytes) return Error{ErrorCode::OutOfRange, 0};
             KEEL_TRY_ASSIGN(const u64 h_off, sb.to_file_offset(h_addr));
+            const u64 rsize = reader.size();
+            if (h_off > rsize || h_len > rsize - h_off || h_len > as<u64>(Limits<usize>::kMax)) {
+                return Error{ErrorCode::EndOfFile, 0};
+            }
+            if (io_filter_len == 0u && fapl.max_decompress_bytes > 0u &&
+                h_len > as<u64>(fapl.max_decompress_bytes)) {
+                return Error{ErrorCode::OutOfRange, 0};
+            }
             Array<u8> raw(a);
             raw.resize(as<usize>(h_len));
             KEEL_TRY(reader.read_exact(h_off, raw.as_mut_ref()));
             if (io_filter_len > 0u) {
                 KEEL_TRY_ASSIGN(const u32 fmask, id_cur.read_le32());
                 KEEL_TRY_ASSIGN(const u64 uncomp_sz, id_cur.read_len(sb.sizeof_size));
+                if ((fapl.max_decompress_bytes > 0u && uncomp_sz > as<u64>(fapl.max_decompress_bytes)) ||
+                    uncomp_sz > as<u64>(Limits<usize>::kMax)) {
+                    return Error{ErrorCode::OutOfRange, 0};
+                }
                 return apply_filters_decode(io_filters, fmask, raw.as_ref(), as<usize>(uncomp_sz), fapl, a);
             }
             return raw;
@@ -489,12 +528,22 @@ Result<Array<u8>> FractalHeap::read_object(const ByteReader& reader, const Super
             a));
 
         if (!matched || found_addr == kUndefAddr) return Error{ErrorCode::NotFound, 0};
-        if (found_len > fapl.max_decompress_bytes) return Error{ErrorCode::OutOfRange, 0};
         KEEL_TRY_ASSIGN(const u64 f_off, sb.to_file_offset(found_addr));
+        const u64 rsize = reader.size();
+        if (f_off > rsize || found_len > rsize - f_off || found_len > as<u64>(Limits<usize>::kMax)) {
+            return Error{ErrorCode::EndOfFile, 0};
+        }
+        if (bth.type != 2u && fapl.max_decompress_bytes > 0u && found_len > as<u64>(fapl.max_decompress_bytes)) {
+            return Error{ErrorCode::OutOfRange, 0};
+        }
         Array<u8> raw(a);
         raw.resize(as<usize>(found_len));
         KEEL_TRY(reader.read_exact(f_off, raw.as_mut_ref()));
         if (bth.type == 2u) {
+            if ((fapl.max_decompress_bytes > 0u && found_mem_sz > as<u64>(fapl.max_decompress_bytes)) ||
+                found_mem_sz > as<u64>(Limits<usize>::kMax)) {
+                return Error{ErrorCode::OutOfRange, 0};
+            }
             return apply_filters_decode(io_filters, found_mask, raw.as_ref(), as<usize>(found_mem_sz), fapl, a);
         }
         return raw;

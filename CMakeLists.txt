@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(keel_hdf5 VERSION 1.2.0 LANGUAGES CXX)
+project(keel_hdf5 VERSION 1.2.1 LANGUAGES CXX)
 
 option(KEEL_HDF5_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in keel_hdf5" ON)
 option(KEEL_HDF5_NO_EXCEPTIONS_RTTI "Compile keel_hdf5 without C++ exceptions and RTTI" OFF)
@@ -44,7 +44,7 @@ if(NOT TARGET keel::compress)
     FetchContent_Declare(
         keel_compress
         GIT_REPOSITORY https://github.com/keelcpp/compress.git
-        GIT_TAG        019fd2658015972ffdfa613fc220fcdfe1fba0d8
+        GIT_TAG        772036858eb3552b03eb44b9b25f69e269ad0c09
     )
     FetchContent_MakeAvailable(keel_compress)
 endif()

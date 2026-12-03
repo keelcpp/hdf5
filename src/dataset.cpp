@@ -690,17 +690,17 @@ Error Dataset::set_extent(ArrayRef<u64> new_dims) {
         updates.as_ref());
 }
 
-Error Dataset::append_raw(ByteRef frames_bytes, u64 frame_count) {
+Error Dataset::append_raw(ByteRef raw_records, u64 record_count) {
     if (!is_valid()) return Error{ErrorCode::InvalidArgument, 0};
     KEEL_TRY_ASSIGN(Datatype dt, datatype(m_state->alloc));
-    return append(dt, frames_bytes, frame_count);
+    return append(dt, raw_records, record_count);
 }
 
-Error Dataset::append(const Datatype& mem_type, ByteRef frames_bytes, u64 frame_count) {
+Error Dataset::append(const Datatype& mem_type, ByteRef records, u64 record_count) {
     if (!is_valid()) return Error{ErrorCode::InvalidArgument, 0};
     if (!m_state->can_write()) return Error{ErrorCode::PermissionDenied, 0};
     if (m_state->has_active_stream(m_addr)) return Error{ErrorCode::InvalidArgument, 0};
-    if (frame_count == 0u) return frames_bytes.empty() ? Error::ok() : Error{ErrorCode::InvalidArgument, 0};
+    if (record_count == 0u) return records.empty() ? Error::ok() : Error{ErrorCode::InvalidArgument, 0};
 
     ArenaTemp scratch = get_scratch(m_state->alloc);
     KEEL_TRY_ASSIGN(Dataspace old_sp, dataspace(scratch.allocator()));
@@ -717,11 +717,11 @@ Error Dataset::append(const Datatype& mem_type, ByteRef frames_bytes, u64 frame_
     start.resize(rank, 0u);
     count.resize(rank);
 
-    if (!detail::add_u64(old_dims[0], frame_count, new_dims[0])) {
+    if (!detail::add_u64(old_dims[0], record_count, new_dims[0])) {
         return Error{ErrorCode::Overflow, 0};
     }
     start[0] = old_dims[0];
-    count[0] = frame_count;
+    count[0] = record_count;
     for (usize d = 1u; d < rank; ++d) {
         if (old_dims[d] == 0u) return Error{ErrorCode::InvalidArgument, 0};
         new_dims[d] = old_dims[d];
@@ -732,7 +732,7 @@ Error Dataset::append(const Datatype& mem_type, ByteRef frames_bytes, u64 frame_
     KEEL_TRY_ASSIGN(Dataspace file_sp, dataspace(scratch.allocator()));
     KEEL_TRY(file_sp.select_hyperslab(SelectOp::Set, start.as_ref(), {}, count.as_ref(), {}));
     KEEL_TRY_ASSIGN(Dataspace mem_sp, Dataspace::simple(count.as_ref(), {}, scratch.allocator()));
-    return write(mem_type, mem_sp, file_sp, frames_bytes);
+    return write(mem_type, mem_sp, file_sp, records);
 }
 
 // ============================================================================

@@ -92,7 +92,9 @@ Result<Array<ChunkRecord>> query_fixed_array_chunks(const ByteReader& reader, co
         if (c_lo[d] > c_hi[d]) return out;
         if (!mul_u64(total_hit, c_hi[d] - c_lo[d] + 1u, total_hit)) return Error{ErrorCode::Overflow, 0};
     }
-    if (total_hit > as<u64>(fapl.max_chunks)) return Error{ErrorCode::OutOfRange, 0};
+    if ((fapl.max_chunks > 0u && total_hit > as<u64>(fapl.max_chunks)) || total_hit > as<u64>(Limits<usize>::kMax)) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
 
     KEEL_TRY_ASSIGN(const u64 fadb_off, sb.to_file_offset(dblk_addr));
     const u64 page_nelmts = (page_bits > 0u && page_bits < 60u) ? (u64{1u} << page_bits) : Limits<u64>::kMax;
@@ -102,9 +104,11 @@ Result<Array<ChunkRecord>> query_fixed_array_chunks(const ByteReader& reader, co
     if (!is_paged) {
         // Unpaged FADB: [4B "FADB"][u8 ver=0][u8 cid][sizeof_addr hdr_addr][max_nelmts * entry_sz][4B lookup3]
         usize total_fadb = 0u;
+        const u64 rsize = reader.size();
         if (!mul_usize(as<usize>(max_nelmts), as<usize>(entry_sz), total_fadb) ||
-            !add_usize(total_fadb, fadb_prefix + 4u, total_fadb) || total_fadb > fapl.max_decompress_bytes) {
-            return Error{ErrorCode::OutOfRange, 0};
+            !add_usize(total_fadb, fadb_prefix + 4u, total_fadb) || fadb_off > rsize ||
+            as<u64>(total_fadb) > rsize - fadb_off) {
+            return Error{ErrorCode::EndOfFile, 0};
         }
         Array<u8> fadb(scratch.allocator());
         fadb.resize(total_fadb);
@@ -502,7 +506,9 @@ Result<Array<ChunkRecord>> query_extensible_array_chunks(const ByteReader& reade
         if (c_lo[d] > c_hi[d]) return out;
         if (!mul_u64(total_hit, c_hi[d] - c_lo[d] + 1u, total_hit)) return Error{ErrorCode::Overflow, 0};
     }
-    if (total_hit > as<u64>(fapl.max_chunks)) return Error{ErrorCode::OutOfRange, 0};
+    if ((fapl.max_chunks > 0u && total_hit > as<u64>(fapl.max_chunks)) || total_hit > as<u64>(Limits<usize>::kMax)) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
 
     ExtArrayReader ear(reader, sb, hdr, uncompressed_chunk_bytes, scratch.allocator());
     KEEL_TRY(ear.init());
@@ -590,7 +596,7 @@ Result<Array<ChunkRecord>> query_btree_v2_chunks(const ByteReader& reader, const
             cr.elem_offset[d] = sc_d * layout.chunk_dims[d];
         }
         if (in_box) {
-            if (out.size() >= fapl.max_chunks) return Error{ErrorCode::OutOfRange, 0};
+            if (fapl.max_chunks > 0u && out.size() >= fapl.max_chunks) return Error{ErrorCode::OutOfRange, 0};
             cr.chunk_addr = c_addr;
             cr.nbytes = c_nb;
             cr.filter_mask = c_fm;
@@ -679,7 +685,10 @@ Result<Array<ChunkRecord>> query_chunk_index(const ByteReader& reader, const Sup
             if (c_lo[d] > c_hi[d]) return out;
             if (!mul_u64(total_hit, c_hi[d] - c_lo[d] + 1u, total_hit)) return Error{ErrorCode::Overflow, 0};
         }
-        if (total_hit > as<u64>(fapl.max_chunks)) return Error{ErrorCode::OutOfRange, 0};
+        if ((fapl.max_chunks > 0u && total_hit > as<u64>(fapl.max_chunks)) ||
+            total_hit > as<u64>(Limits<usize>::kMax)) {
+            return Error{ErrorCode::OutOfRange, 0};
+        }
 
         out.reserve(as<usize>(total_hit));
         SmallArray<u64, 4> cur_c = c_lo.clone(a);

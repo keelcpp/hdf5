@@ -793,7 +793,6 @@ Result<DatasetStreamWriter> Group::create_stream_dataset(StringRef path, const D
                                                          const StreamDatasetSpec& spec, const LinkCreateProps& lcpl) {
     if (!is_valid()) return Error{ErrorCode::InvalidArgument, 0};
     if (!m_state->can_write()) return Error{ErrorCode::PermissionDenied, 0};
-    if (spec.frames_per_chunk == 0u) return Error{ErrorCode::InvalidArgument, 0};
     if (dtype_has_vlen_or_ref_impl(type) || type.byte_size == 0u) {
         return Error{ErrorCode::NotSupported, 0};
     }
@@ -802,7 +801,12 @@ Result<DatasetStreamWriter> Group::create_stream_dataset(StringRef path, const D
         return Error{ErrorCode::NotSupported, 0};
     }
 
-    const usize rank = 1u + spec.frame_dims.size();
+    const usize rank = 1u + spec.slice_dims.size();
+    if (rank > kMaxRank) return Error{ErrorCode::InvalidArgument, 0};
+    if (!spec.chunk_dims.empty() && spec.chunk_dims.size() != rank) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
     ArenaTemp scratch = get_scratch(m_state->alloc);
 
     SmallArray<u64, 4> init_dims(scratch.allocator());
@@ -812,18 +816,24 @@ Result<DatasetStreamWriter> Group::create_stream_dataset(StringRef path, const D
     max_dims.resize(rank);
     chunk_dims.resize(rank);
 
+    const u64 c0 = spec.chunk_dims.empty() ? spec.records_per_chunk : spec.chunk_dims[0];
+    if (c0 == 0u || c0 == kUnlimitedDim) return Error{ErrorCode::InvalidArgument, 0};
+
     init_dims[0] = 0u;
     max_dims[0] = kUnlimitedDim;
-    chunk_dims[0] = spec.frames_per_chunk;
+    chunk_dims[0] = c0;
 
-    u64 chunk_numel = spec.frames_per_chunk;
-    for (usize d = 0u; d < spec.frame_dims.size(); ++d) {
-        const u64 fd = spec.frame_dims[d];
-        if (fd == 0u || fd == kUnlimitedDim) return Error{ErrorCode::InvalidArgument, 0};
-        init_dims[d + 1u] = fd;
-        max_dims[d + 1u] = fd;
-        chunk_dims[d + 1u] = fd;
-        if (!detail::mul_u64(chunk_numel, fd, chunk_numel)) return Error{ErrorCode::Overflow, 0};
+    u64 chunk_numel = c0;
+    for (usize d = 0u; d < spec.slice_dims.size(); ++d) {
+        const u64 sd = spec.slice_dims[d];
+        const u64 cd = spec.chunk_dims.empty() ? sd : spec.chunk_dims[d + 1u];
+        if (sd == 0u || sd == kUnlimitedDim || cd == 0u || cd == kUnlimitedDim) {
+            return Error{ErrorCode::InvalidArgument, 0};
+        }
+        init_dims[d + 1u] = sd;
+        max_dims[d + 1u] = sd;
+        chunk_dims[d + 1u] = cd;
+        if (!detail::mul_u64(chunk_numel, cd, chunk_numel)) return Error{ErrorCode::Overflow, 0};
     }
 
     const u32 disk_elem_sz = detail::on_disk_type_size(type, m_state->sb.sizeof_addr);

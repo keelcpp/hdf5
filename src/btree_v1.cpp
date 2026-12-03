@@ -162,7 +162,7 @@ Error traverse_sym_btree(const ByteReader& reader, const Superblock& sb, Addr no
 Error traverse_chunk_btree_v1(const ByteReader& reader, const Superblock& sb, Addr node_addr, ArrayRef<u64> chunk_dims,
                               ArrayRef<u64> box_lo, ArrayRef<u64> box_hi_inc, usize depth, usize max_depth,
                               usize max_chunks, Array<ChunkRecord>& out, Allocator* alloc) {
-    if (depth > max_depth) return Error{ErrorCode::OutOfRange, 0};
+    if (max_depth > 0u && depth > max_depth) return Error{ErrorCode::OutOfRange, 0};
     KEEL_TRY_ASSIGN(const u64 file_off, sb.to_file_offset(node_addr));
 
     const usize hdr_len = 8u + as<usize>(sb.sizeof_addr) * 2u;
@@ -209,7 +209,7 @@ Error traverse_chunk_btree_v1(const ByteReader& reader, const Superblock& sb, Ad
         if (node_level == 0u) {
             if (child_addr != kUndefAddr && nbytes > 0u &&
                 chunk_intersects_box(lo_key_coords.as_ref(), chunk_dims, box_lo, box_hi_inc)) {
-                if (out.size() >= max_chunks) return Error{ErrorCode::OutOfRange, 0};
+                if (max_chunks > 0u && out.size() >= max_chunks) return Error{ErrorCode::OutOfRange, 0};
                 ChunkRecord rec(alloc);
                 rec.elem_offset.resize(rank);
                 for (usize d = 0u; d < rank; ++d) rec.elem_offset[d] = lo_key_coords[d];

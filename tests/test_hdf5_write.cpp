@@ -704,21 +704,20 @@ void test_stream_writer_zero_alloc_hot_loop() {
 
     FileCreateProps fcpl{};
     FileAccessProps fapl{};
-    fapl.prealloc_window_bytes = 16ULL * 1024ULL * 1024ULL;
 
     auto fc = File::create_in_store(keel::move(ms), fcpl, fapl, &counting_alloc);
     CHECK(fc.is_ok());
     File f = keel::move(fc.value());
 
-    const keel::u64 fdims[2] = {64u, 64u}; // 64x64 u16 = 8 KiB/frame
+    const keel::u64 sdims[2] = {64u, 64u};
     StreamDatasetSpec spec_raw(&counting_alloc);
-    spec_raw.set_frame_dims(keel::ArrayRef<const keel::u64>(fdims, 2u));
-    spec_raw.frames_per_chunk = 1u;
+    spec_raw.set_slice_dims(keel::ArrayRef<const keel::u64>(sdims, 2u));
+    spec_raw.records_per_chunk = 1u;
     spec_raw.checkpoint_every_chunks = 64u;
 
     StreamDatasetSpec spec_lz4(&counting_alloc);
-    spec_lz4.set_frame_dims(keel::ArrayRef<const keel::u64>(fdims, 2u));
-    spec_lz4.frames_per_chunk = 1u;
+    spec_lz4.set_slice_dims(keel::ArrayRef<const keel::u64>(sdims, 2u));
+    spec_lz4.records_per_chunk = 1u;
     spec_lz4.filters.add_shuffle();
     spec_lz4.filters.add_lz4();
     spec_lz4.filters.add_fletcher32();
@@ -772,7 +771,7 @@ void test_extensible_array_50k_chunks_paged_tiers() {
     File f = keel::move(fc.value());
 
     StreamDatasetSpec spec{};
-    spec.frames_per_chunk = 1u;
+    spec.records_per_chunk = 1u;
     auto sw = f.create_stream_dataset("/paged_50k", Datatype::uint32(), spec);
     CHECK(sw.is_ok());
 
@@ -781,7 +780,7 @@ void test_extensible_array_50k_chunks_paged_tiers() {
         const keel::u32 v = keel::as<keel::u32>(i * 2654435761ULL ^ 0xA5A55A5Au);
         CHECK(sw->append_elements(keel::ArrayRef<const keel::u32>(&v, 1u), 1u).is_ok());
     }
-    CHECK(sw->frames_written() == kTotal);
+    CHECK(sw->records_written() == kTotal);
     CHECK(sw->close().is_ok());
     CHECK(f.flush().is_ok());
 
@@ -890,15 +889,15 @@ void test_multistream_crash_checkpoint_and_resume(keel::StringRef out_dir) {
         LinkCreateProps lcpl{};
         lcpl.create_intermediate_groups = true;
 
-        const keel::u64 fdims[2] = {kH, kW};
+        const keel::u64 sdims[2] = {kH, kW};
         StreamDatasetSpec img_spec{};
-        img_spec.set_frame_dims(keel::ArrayRef<const keel::u64>(fdims, 2u));
-        img_spec.frames_per_chunk = 1u;
+        img_spec.set_slice_dims(keel::ArrayRef<const keel::u64>(sdims, 2u));
+        img_spec.records_per_chunk = 1u;
         img_spec.filters.add_shuffle();
         img_spec.filters.add_lz4();
 
         StreamDatasetSpec ts_spec{};
-        ts_spec.frames_per_chunk = 8u; // Deliberately multi-frame chunk to test partial-chunk checkpoint & resume!
+        ts_spec.records_per_chunk = 8u; // Deliberately multi-record chunk to test partial-chunk checkpoint & resume!
         const keel::u64 ts_fill = 0xFFFFFFFFFFFFFFFFULL;
         ts_spec.set_fill_value_bytes(keel::ByteRef(reinterpret_cast<const keel::u8*>(&ts_fill), 8u));
 
@@ -928,8 +927,8 @@ void test_multistream_crash_checkpoint_and_resume(keel::StringRef out_dir) {
         }
 
         CHECK(f.flush().is_ok());
-        CHECK(w_img->published_frames() == 10u);
-        CHECK(w_ts->published_frames() == 10u);
+        CHECK(w_img->published_records() == 10u);
+        CHECK(w_ts->published_records() == 10u);
 
         // Copy raw file bytes on disk RIGHT NOW while writers are still open (simulating abrupt power loss / kill -9!)
         auto raw_disk = keel::fs_read_file(path.as_ref());
@@ -990,8 +989,8 @@ void test_multistream_crash_checkpoint_and_resume(keel::StringRef out_dir) {
         auto w_img = d_img->open_stream_writer();
         auto w_ts = d_ts->open_stream_writer();
         CHECK(w_img.is_ok() && w_ts.is_ok());
-        CHECK(w_img->frames_written() == 15u);
-        CHECK(w_ts->frames_written() == 15u);
+        CHECK(w_img->records_written() == 15u);
+        CHECK(w_ts->records_written() == 15u);
 
         keel::Array<keel::u16> img;
         img.resize(kPix);
@@ -1063,6 +1062,144 @@ void test_multistream_crash_checkpoint_and_resume(keel::StringRef out_dir) {
     }
 }
 
+void test_stream_writer_general_nd_tiled_and_compound() {
+    using namespace keel::hdf5;
+
+    auto ms = keel::make_unique<MemoryStore>();
+    MemoryStore* raw_ms = ms.get();
+    auto fc = File::create_in_store(keel::move(ms));
+    CHECK(fc.is_ok());
+    File f = keel::move(fc.value());
+
+    // 1. Compound telemetry records `{u64 seq; f64 value; i32 code; u32 pad}` (24 bytes)
+    struct TelemetryRec {
+        keel::u64 seq = 0u;
+        keel::f64 value = 0.0;
+        keel::i32 code = 0;
+        keel::u32 flags = 0u;
+    };
+    static_assert(sizeof(TelemetryRec) == 24u);
+
+    Datatype cdt = Datatype::compound_empty(sizeof(TelemetryRec));
+    CHECK(cdt.compound_insert("seq", 0u, Datatype::uint64()).is_ok());
+    CHECK(cdt.compound_insert("value", 8u, Datatype::float64()).is_ok());
+    CHECK(cdt.compound_insert("code", 16u, Datatype::int32()).is_ok());
+    CHECK(cdt.compound_insert("flags", 20u, Datatype::uint32()).is_ok());
+
+    StreamDatasetSpec c_spec{};
+    c_spec.records_per_chunk = 5u;
+    c_spec.filters.add_deflate(5u);
+
+    // 2. Arbitrary 3D tensor `{0, 25, 30}` with non-divisible tiled `chunk_dims = {3, 8, 11}` (4x3 = 12 tiles per slab!)
+    const keel::u64 sdims[2] = {25u, 30u};
+    const keel::u64 cdims[3] = {3u, 8u, 11u};
+    StreamDatasetSpec t_spec{};
+    t_spec.set_slice_dims(keel::ArrayRef<const keel::u64>(sdims, 2u));
+    t_spec.set_chunk_dims(keel::ArrayRef<const keel::u64>(cdims, 3u));
+    const keel::f32 fill_f = -7.5f;
+    t_spec.set_fill_value_bytes(keel::ByteRef(reinterpret_cast<const keel::u8*>(&fill_f), sizeof(fill_f)));
+    t_spec.filters.add_shuffle();
+    t_spec.filters.add_lz4();
+
+    {
+        auto w_c = f.create_stream_dataset("/telemetry", cdt, c_spec);
+        auto w_t = f.create_stream_dataset("/tiled_tensor", Datatype::float32(), t_spec);
+        CHECK(w_c.is_ok() && w_t.is_ok());
+        CHECK(w_t->chunk_dims().size() == 3u && w_t->chunk_dims()[1] == 8u && w_t->chunk_dims()[2] == 11u);
+
+        keel::Array<keel::f32> slice;
+        slice.resize(25u * 30u);
+
+        // Append 5 records (`5 % 3 == 2` -> 1 full tiled slab + 2 records in partial tail slab!) and checkpoint + close
+        for (keel::u64 r = 0u; r < 5u; ++r) {
+            TelemetryRec tr{100u + r, keel::as<keel::f64>(r) * 1.25 - 3.0, keel::as<keel::i32>(-10 + keel::as<keel::i32>(r)),
+                            keel::as<keel::u32>(0xA0u + r)};
+            CHECK(w_c->append_raw(keel::ByteRef(reinterpret_cast<const keel::u8*>(&tr), sizeof(tr)), 1u).is_ok());
+
+            for (keel::usize i = 0u; i < 25u; ++i) {
+                for (keel::usize j = 0u; j < 30u; ++j) {
+                    slice[i * 30u + j] = keel::as<keel::f32>(r * 1000u + i * 31u + j);
+                }
+            }
+            CHECK(w_t->append_elements<keel::f32>(slice.as_ref(), 1u).is_ok());
+        }
+        CHECK(w_t->checkpoint().is_ok());
+        CHECK(w_t->chunks_written() == 2u * 12u); // 2 slabs * (ceil(25/8)=4 * ceil(30/11)=3) = 24 tile chunks!
+        CHECK(w_c->close().is_ok());
+        CHECK(w_t->close().is_ok());
+    }
+
+    // Reopen `Dataset::open_stream_writer()` on the partial 5-record tiled tensor and append 6 more records (total 11)!
+    {
+        auto ds_c = f.open_dataset("/telemetry");
+        auto ds_t = f.open_dataset("/tiled_tensor");
+        CHECK(ds_c.is_ok() && ds_t.is_ok());
+
+        auto w_c = ds_c->open_stream_writer();
+        auto w_t = ds_t->open_stream_writer();
+        CHECK(w_c.is_ok() && w_t.is_ok());
+        CHECK(w_c->records_written() == 5u);
+        CHECK(w_t->records_written() == 5u);
+
+        keel::Array<keel::f32> slice;
+        slice.resize(25u * 30u);
+        for (keel::u64 r = 5u; r < 11u; ++r) {
+            TelemetryRec tr{100u + r, keel::as<keel::f64>(r) * 1.25 - 3.0, keel::as<keel::i32>(-10 + keel::as<keel::i32>(r)),
+                            keel::as<keel::u32>(0xA0u + r)};
+            CHECK(w_c->append(cdt, keel::ByteRef(reinterpret_cast<const keel::u8*>(&tr), sizeof(tr)), 1u).is_ok());
+
+            for (keel::usize i = 0u; i < 25u; ++i) {
+                for (keel::usize j = 0u; j < 30u; ++j) {
+                    slice[i * 30u + j] = keel::as<keel::f32>(r * 1000u + i * 31u + j);
+                }
+            }
+            CHECK(w_t->append_elements<keel::f32>(slice.as_ref(), 1u).is_ok());
+        }
+        CHECK(w_c->close().is_ok());
+        CHECK(w_t->close().is_ok());
+        CHECK(f.flush().is_ok());
+    }
+
+    // Read back both datasets and verify every single record and element!
+    auto ro = File::open_bytes(raw_ms->bytes());
+    CHECK(f.close().is_ok());
+    CHECK(ro.is_ok());
+    auto dc = ro->open_dataset("/telemetry");
+    auto dt = ro->open_dataset("/tiled_tensor");
+    CHECK(dc.is_ok() && dt.is_ok());
+
+    auto cb = dc->read_all(cdt);
+    CHECK(cb.is_ok() && cb->size() == 11u * sizeof(TelemetryRec));
+    if (cb.is_ok() && cb->size() == 11u * sizeof(TelemetryRec)) {
+        const auto* recs = reinterpret_cast<const TelemetryRec*>(cb->data());
+        for (keel::u64 r = 0u; r < 11u; ++r) {
+            CHECK(recs[r].seq == 100u + r);
+            CHECK(recs[r].value == keel::as<keel::f64>(r) * 1.25 - 3.0);
+            CHECK(recs[r].code == keel::as<keel::i32>(-10 + keel::as<keel::i32>(r)));
+            CHECK(recs[r].flags == keel::as<keel::u32>(0xA0u + r));
+        }
+    }
+
+    auto tb = dt->read_all(Datatype::float32());
+    CHECK(tb.is_ok() && tb->size() == 11u * 25u * 30u * sizeof(keel::f32));
+    if (tb.is_ok() && tb->size() == 11u * 25u * 30u * sizeof(keel::f32)) {
+        const auto* tv = reinterpret_cast<const keel::f32*>(tb->data());
+        bool tensor_ok = true;
+        for (keel::u64 r = 0u; r < 11u; ++r) {
+            for (keel::usize i = 0u; i < 25u; ++i) {
+                for (keel::usize j = 0u; j < 30u; ++j) {
+                    const keel::f32 exp = keel::as<keel::f32>(r * 1000u + i * 31u + j);
+                    if (tv[keel::as<keel::usize>(r) * 750u + i * 30u + j] != exp) {
+                        tensor_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(tensor_ok);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1087,6 +1224,7 @@ int main(int argc, char** argv) {
     test_stream_writer_zero_alloc_hot_loop();
     test_extensible_array_50k_chunks_paged_tiers();
     test_multistream_crash_checkpoint_and_resume(out_dir);
+    test_stream_writer_general_nd_tiled_and_compound();
 
     if (g_failures != 0) {
         keel::println("test_hdf5_write FAILED with {} error(s).", g_failures);

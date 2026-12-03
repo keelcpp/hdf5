@@ -398,7 +398,7 @@ Error parse_external_files_message(const ByteReader& reader, const Superblock& s
     KEEL_TRY_ASSIGN(const Addr heap_addr, cur.read_addr(sb.sizeof_addr));
 
     ArenaTemp scratch = get_scratch(alloc);
-    KEEL_TRY_ASSIGN(LocalHeap lh, read_local_heap(reader, sb, heap_addr, 16ULL * 1024ULL * 1024ULL, scratch.allocator()));
+    KEEL_TRY_ASSIGN(LocalHeap lh, read_local_heap(reader, sb, heap_addr, 0u, scratch.allocator()));
 
     oh.external_segments.reserve(slots_used);
     for (u16 i = 0u; i < slots_used; ++i) {
@@ -591,9 +591,10 @@ Error scan_object_header_messages(const ByteReader& reader, const Superblock& sb
         const usize prefix_len = hcur.pos();
 
         u64 total_chunk0 = 0u;
+        const u64 rsize = reader.size();
         if (!add_u64(as<u64>(prefix_len), chunk0_sz, total_chunk0) || !add_u64(total_chunk0, 4u, total_chunk0) ||
-            total_chunk0 > 64ULL * 1024ULL * 1024ULL) {
-            return Error{ErrorCode::OutOfRange, 0};
+            file_off > rsize || total_chunk0 > rsize - file_off || total_chunk0 > as<u64>(Limits<usize>::kMax)) {
+            return Error{ErrorCode::EndOfFile, 0};
         }
 
         Array<u8> chunk0(scratch.allocator());
@@ -634,11 +635,13 @@ Error scan_object_header_messages(const ByteReader& reader, const Superblock& sb
         KEEL_TRY(parse_v2_messages(ByteRef(chunk0.data() + prefix_len, as<usize>(chunk0_sz))));
 
         usize q_idx = 0u;
+        const u64 max_cont_blocks = rsize / 8u + 1u;
         while (q_idx < cont_queue.size()) {
-            if (q_idx > 4096u) return Error{ErrorCode::OutOfRange, 0};
+            if (as<u64>(q_idx) > max_cont_blocks) return Error{ErrorCode::InvalidData, 0};
             const ContinuationBlock cb = cont_queue[q_idx++];
-            if (cb.length < 8u || cb.length > 64ULL * 1024ULL * 1024ULL) return Error{ErrorCode::InvalidData, 0};
+            if (cb.length < 8u || cb.length > as<u64>(Limits<usize>::kMax)) return Error{ErrorCode::InvalidData, 0};
             KEEL_TRY_ASSIGN(const u64 c_off, sb.to_file_offset(cb.addr));
+            if (c_off > rsize || cb.length > rsize - c_off) return Error{ErrorCode::EndOfFile, 0};
             Array<u8> ochk(scratch.allocator());
             ochk.resize(as<usize>(cb.length));
             KEEL_TRY(reader.read_exact(c_off, ochk.as_mut_ref()));
@@ -664,7 +667,10 @@ Error scan_object_header_messages(const ByteReader& reader, const Superblock& sb
     KEEL_TRY_ASSIGN(const u32 ref_cnt, hcur.read_le32());
     (void)ref_cnt;
     KEEL_TRY_ASSIGN(const u32 chunk0_sz, hcur.read_le32());
-    if (chunk0_sz > 64u * 1024u * 1024u) return Error{ErrorCode::OutOfRange, 0};
+    const u64 rsize = reader.size();
+    if (file_off + 16u > rsize || as<u64>(chunk0_sz) > rsize - (file_off + 16u)) {
+        return Error{ErrorCode::EndOfFile, 0};
+    }
 
     // Note: v1 header prefix is 12 bytes, aligned to 8-byte boundary -> 4 bytes padding -> messages start at +16!
     Array<u8> chunk0(scratch.allocator());
@@ -697,11 +703,13 @@ Error scan_object_header_messages(const ByteReader& reader, const Superblock& sb
     KEEL_TRY(parse_v1_messages(chunk0.as_ref()));
 
     usize q_idx = 0u;
+    const u64 max_cont_blocks = rsize / 8u + 1u;
     while (q_idx < cont_queue.size()) {
-        if (q_idx > 4096u) return Error{ErrorCode::OutOfRange, 0};
+        if (as<u64>(q_idx) > max_cont_blocks) return Error{ErrorCode::InvalidData, 0};
         const ContinuationBlock cb = cont_queue[q_idx++];
-        if (cb.length > 64ULL * 1024ULL * 1024ULL) return Error{ErrorCode::OutOfRange, 0};
+        if (cb.length > as<u64>(Limits<usize>::kMax)) return Error{ErrorCode::OutOfRange, 0};
         KEEL_TRY_ASSIGN(const u64 c_off, sb.to_file_offset(cb.addr));
+        if (c_off > rsize || cb.length > rsize - c_off) return Error{ErrorCode::EndOfFile, 0};
         Array<u8> cblk(scratch.allocator());
         cblk.resize(as<usize>(cb.length));
         KEEL_TRY(reader.read_exact(c_off, cblk.as_mut_ref()));

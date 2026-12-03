@@ -239,8 +239,9 @@ LinkInfo LinkInfo::clone(Allocator* alloc) const {
 StreamDatasetSpec StreamDatasetSpec::clone(Allocator* alloc) const {
     Allocator* a = detail::resolve_alloc(alloc);
     StreamDatasetSpec out(a);
-    out.frame_dims = frame_dims.clone(a);
-    out.frames_per_chunk = frames_per_chunk;
+    out.slice_dims = slice_dims.clone(a);
+    out.chunk_dims = chunk_dims.clone(a);
+    out.records_per_chunk = records_per_chunk;
     out.filters = filters.clone(a);
     out.fill_value = fill_value.clone(a);
     out.has_explicit_fill_value = has_explicit_fill_value;
@@ -249,10 +250,20 @@ StreamDatasetSpec StreamDatasetSpec::clone(Allocator* alloc) const {
     return out;
 }
 
-void StreamDatasetSpec::set_frame_dims(ArrayRef<u64> dims) {
-    frame_dims.resize(dims.size());
+void StreamDatasetSpec::set_slice_dims(ArrayRef<u64> dims) {
+    slice_dims.resize(dims.size());
     for (usize i = 0u; i < dims.size(); ++i) {
-        frame_dims[i] = dims[i];
+        slice_dims[i] = dims[i];
+    }
+}
+
+void StreamDatasetSpec::set_chunk_dims(ArrayRef<u64> dims) {
+    chunk_dims.resize(dims.size());
+    for (usize i = 0u; i < dims.size(); ++i) {
+        chunk_dims[i] = dims[i];
+    }
+    if (!dims.empty()) {
+        records_per_chunk = dims[0];
     }
 }
 

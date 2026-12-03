@@ -2,6 +2,17 @@
 
 All notable changes to `keel::hdf5` (`keel_hdf5`) will be documented in this file.
 
+## [1.2.1] - 2026-12-03
+
+### Changed
+- **Domain-Neutral N-D Streaming & Arbitrary Chunk Tiling (`StreamDatasetSpec` / `DatasetStreamWriter`)**:
+  - Generalized streaming API to domain-neutral N-D slices/records (`slice_dims`, `chunk_dims`, `records_per_chunk`, `record_byte_size`, `records_written`, `published_records`) supporting arbitrary fixed-size HDF5 datatypes (`Compound`, multi-channel arrays, scalars, N-D tensors) and arbitrary inner `chunk_dims` sub-tiling (including non-divisor edge-padded tiles and partial-slab resume in `Dataset::open_stream_writer`).
+  - Removed function-local `static` fallback object in `DatasetStreamWriter::datatype()`.
+- **Removed Hardcoded Byte & Chunk Ceilings (`0` = Unlimited by Default)**:
+  - Set `kDefaultMaxDecompressBytes = 0`, `kDefaultMaxChunks = 0`, `kDefaultChunkCacheBytes = 0`, and `DatasetTransferProps::max_temp_buffer_bytes = 0`, replacing internal `4M` / `16 MiB` / `64 MiB` / `512 MiB` magic caps across `heaps.cpp`, `object_header.cpp`, `dataspace.cpp`, `chunk_index.cpp`, `btree_v1.cpp`, `selection_iter.cpp`, and `writer_core.cpp` with exact `reader.size()` and `usize` overflow bounds checks (while still honoring explicit non-zero sandboxing limits in `FileAccessProps`).
+- **Zero-Copy Axis-0 Slice Fast Path in `Dataset::read`**:
+  - Added direct single-read / single-decode fast path in `read_dataset_selection` for contiguous slices along dimension `0` when inner chunk dimensions match dataset dimensions, eliminating intermediate buffers and row-by-row copy loops.
+
 ## [1.2.0] - 2026-12-03
 
 ### Added

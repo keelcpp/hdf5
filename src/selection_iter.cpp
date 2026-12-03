@@ -406,8 +406,10 @@ Error decode_serialized_selection(BinaryCursor& cur, Dataspace& space, Allocator
         }
         if (as<usize>(rank) != space.rank()) return Error{ErrorCode::InvalidData, 0};
         usize flat_cnt = 0u;
-        if (!mul_usize(as<usize>(npts), as<usize>(rank), flat_cnt) || flat_cnt > 16ULL * 1024ULL * 1024ULL) {
-            return Error{ErrorCode::OutOfRange, 0};
+        usize need_bytes = 0u;
+        if (!mul_usize(as<usize>(npts), as<usize>(rank), flat_cnt) ||
+            !mul_usize(flat_cnt, as<usize>(enc_w), need_bytes) || need_bytes > cur.remaining()) {
+            return Error{ErrorCode::EndOfFile, 0};
         }
         Array<u64> coords(scratch_alloc);
         coords.resize(flat_cnt);
@@ -701,13 +703,84 @@ Error read_dataset_selection(const ByteReader& reader, const Superblock& sb, con
             }
             const SmallArray<u64, 4> sel_strides = compute_row_major_strides(sel_axis_len.as_ref(), scratch.allocator());
 
+            // Contiguous axis-0 slice fast path: when `mem_runs.size() == 1` and all inner axes `d >= 1` span `[0..fdims[d])`
+            // with `cdims[d] == fdims[d]`, each chunk's intersection is a single contiguous span in both chunk & `out_buf`!
+            bool full_axis0_contig = (mem_runs.size() == 1u && hs_count[0] == 1u);
+            u64 inner_elems = 1u;
+            for (usize d = 1u; d < rank; ++d) {
+                if (hs_count[d] != 1u || hs_start[d] != 0u || hs_block[d] != fdims[d] || cdims[d] != fdims[d]) {
+                    full_axis0_contig = false;
+                    break;
+                }
+                inner_elems *= fdims[d];
+            }
+
+            const bool is_filt = oh.has_filters && !oh.filters.empty();
+            const bool direct_mem = (mem_type.equals(oh.datatype) && oh.datatype.kind != TypeClass::Reference &&
+                                     oh.datatype.kind != TypeClass::VarLen);
+            const u64 rsize = reader.size();
+
+            if (full_axis0_contig) {
+                Array<u8> raw_chunk(scratch.allocator());
+                for (usize ci = 0u; ci < chunks.size(); ++ci) {
+                    const ChunkRecord& cr = chunks[ci];
+                    KEEL_TRY_ASSIGN(const u64 c_file_off, sb.to_file_offset(cr.chunk_addr));
+                    if (c_file_off > rsize || cr.nbytes > rsize - c_file_off ||
+                        cr.nbytes > as<u64>(Limits<usize>::kMax)) {
+                        return Error{ErrorCode::EndOfFile, 0};
+                    }
+
+                    const u64 c0_lo = cr.elem_offset[0];
+                    const u64 c0_hi = min(fdims[0], c0_lo + cdims[0]);
+                    const u64 s0_lo = hs_start[0];
+                    const u64 s0_hi = hs_start[0] + hs_block[0];
+                    const u64 i0_lo = max(c0_lo, s0_lo);
+                    const u64 i0_hi = min(c0_hi, s0_hi);
+                    if (i0_lo >= i0_hi) continue;
+
+                    const usize in_chunk_elem_off = as<usize>((i0_lo - c0_lo) * inner_elems);
+                    const usize span_elems = as<usize>((i0_hi - i0_lo) * inner_elems);
+                    const usize dst_elem_off =
+                        as<usize>(mem_runs[0].linear_index + (i0_lo - s0_lo) * inner_elems);
+                    u8* dst_ptr = out_buf.data() + dst_elem_off * mem_elem_sz;
+
+                    if (!is_filt && direct_mem) {
+                        const u64 read_off = c_file_off + as<u64>(in_chunk_elem_off) * as<u64>(disk_elem_sz);
+                        KEEL_TRY(reader.read_exact(read_off, MutByteRef(dst_ptr, span_elems * mem_elem_sz)));
+                    } else if (!is_filt) {
+                        const u64 read_off = c_file_off + as<u64>(in_chunk_elem_off) * as<u64>(disk_elem_sz);
+                        raw_chunk.resize(span_elems * disk_elem_sz);
+                        KEEL_TRY(reader.read_exact(read_off, raw_chunk.as_mut_ref()));
+                        KEEL_TRY(convert_disk_to_mem(oh.datatype, sb.sizeof_addr, raw_chunk.as_ref(), mem_type,
+                                                     MutByteRef(dst_ptr, span_elems * mem_elem_sz), span_elems));
+                    } else {
+                        raw_chunk.resize(as<usize>(cr.nbytes));
+                        KEEL_TRY(reader.read_exact(c_file_off, raw_chunk.as_mut_ref()));
+                        KEEL_TRY_ASSIGN(Array<u8> chunk_data,
+                                        apply_filters_decode(oh.filters, cr.filter_mask, raw_chunk.as_ref(),
+                                                             uncompressed_chunk_bytes, fapl, scratch.allocator()));
+                        const ByteRef src_span(chunk_data.data() + in_chunk_elem_off * disk_elem_sz,
+                                               span_elems * disk_elem_sz);
+                        if (direct_mem) {
+                            mem_copy(dst_ptr, src_span.data(), span_elems * mem_elem_sz);
+                        } else {
+                            KEEL_TRY(convert_disk_to_mem(oh.datatype, sb.sizeof_addr, src_span, mem_type,
+                                                         MutByteRef(dst_ptr, span_elems * mem_elem_sz), span_elems));
+                        }
+                    }
+                }
+                return Error::ok();
+            }
+
             Array<u8> raw_chunk(scratch.allocator());
             Array<u8> conv_row(scratch.allocator());
 
             for (usize ci = 0u; ci < chunks.size(); ++ci) {
                 const ChunkRecord& cr = chunks[ci];
-                if (cr.nbytes > fapl.max_decompress_bytes + 1024u) return Error{ErrorCode::OutOfRange, 0};
                 KEEL_TRY_ASSIGN(const u64 c_file_off, sb.to_file_offset(cr.chunk_addr));
+                if (c_file_off > rsize || cr.nbytes > rsize - c_file_off || cr.nbytes > as<u64>(Limits<usize>::kMax)) {
+                    return Error{ErrorCode::EndOfFile, 0};
+                }
                 raw_chunk.resize(as<usize>(cr.nbytes));
                 KEEL_TRY(reader.read_exact(c_file_off, raw_chunk.as_mut_ref()));
 

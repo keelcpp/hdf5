@@ -122,17 +122,10 @@ void subtract_box(const HyperBox& a, const HyperBox& b, Array<HyperBox>& out, Al
         return out;
     }
 
-    u64 total_blocks = 1u;
     for (usize d = 0u; d < r; ++d) {
         if (hs.count[d] == 0u || hs.block[d] == 0u) {
             return out;
         }
-        if (!detail::mul_u64(total_blocks, hs.count[d], total_blocks)) {
-            return Error{ErrorCode::Overflow, 0};
-        }
-    }
-    if (total_blocks > 4ULL * 1024ULL * 1024ULL) {
-        return Error{ErrorCode::OutOfRange, 0};
     }
 
     // Coalesce dimensions where stride[d] == block[d] so contiguous spans become a single HyperBox!
@@ -151,7 +144,10 @@ void subtract_box(const HyperBox& a, const HyperBox& b, Array<HyperBox>& out, Al
             eff_count[d] = hs.count[d];
             eff_block[d] = hs.block[d];
         }
-        coalesced_blocks *= eff_count[d];
+        if (!detail::mul_u64(coalesced_blocks, eff_count[d], coalesced_blocks) ||
+            coalesced_blocks > as<u64>(Limits<usize>::kMax)) {
+            return Error{ErrorCode::Overflow, 0};
+        }
     }
 
     out.reserve(as<usize>(coalesced_blocks));

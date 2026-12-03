@@ -76,7 +76,9 @@ Result<Pair<Addr, u16>> FileState::alloc_gcol_object(ByteRef payload) {
         KEEL_TRY(reader().read_exact(gcol_file_off, MutByteRef(hdr_buf, col_hdr_len)));
         BinaryCursor hcur(ByteRef(hdr_buf, col_hdr_len), 8u);
         KEEL_TRY_ASSIGN(const u64 col_sz, hcur.read_len(sb.sizeof_size));
-        if (col_sz >= col_hdr_len && col_sz <= 64ULL * 1024ULL * 1024ULL) {
+        const u64 rsize = reader().size();
+        if (col_sz >= col_hdr_len && gcol_file_off <= rsize && col_sz <= rsize - gcol_file_off &&
+            col_sz <= as<u64>(Limits<usize>::kMax)) {
             Array<u8> col_bytes(scratch.allocator());
             col_bytes.resize(as<usize>(col_sz));
             KEEL_TRY(reader().read_exact(gcol_file_off, col_bytes.as_mut_ref()));

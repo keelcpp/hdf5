@@ -118,12 +118,13 @@ public:
 
     [[nodiscard]] Error set_extent(ArrayRef<u64> new_dims);
 
-    // Appends `frame_count` slices along dimension 0 (growing `dims[0]` by `frame_count`).
-    [[nodiscard]] Error append_raw(ByteRef frames_bytes, u64 frame_count = 1u);
-    [[nodiscard]] Error append(const Datatype& mem_type, ByteRef frames_bytes, u64 frame_count = 1u);
+    // Appends `record_count` slices along dimension 0 (growing `dims[0]` by `record_count`).
+    [[nodiscard]] Error append_raw(ByteRef raw_records, u64 record_count = 1u);
+    [[nodiscard]] Error append(const Datatype& mem_type, ByteRef records, u64 record_count = 1u);
 
     // Opens a deterministic O(1) zero-allocation streaming writer resuming at the current end of dimension 0
-    // (requires Layout v4 `ExtensibleArray` dataset with fixed inner dimensions).
+    // (supports any fixed-size Datatype and any Layout v4 `ExtensibleArray` dataset with fixed inner dimensions,
+    // including sub-tiled inner `chunk_dims`).
     [[nodiscard]] Result<DatasetStreamWriter> open_stream_writer(u64 checkpoint_every_chunks = 0u,
                                                                  u64 prealloc_window_bytes = 0u);
 
@@ -365,8 +366,9 @@ private:
     Arc<detail::FileState> m_state;
 };
 
-// Zero-allocation, O(1) worst-case streaming writer for unbounded frame/telemetry datasets backed by a
-// disk-resident HDF5 Layout v4 Extensible Array (`EAHD`/`EAIB`/`EASB`/`EADB`).
+// Zero-allocation, O(1) deterministic streaming writer for open-ended HDF5 datasets of any rank and fixed-size
+// `Datatype` (scalars, multi-channel signals, Compound records, N-D tensors, images) backed by a disk-resident
+// Layout v4 Extensible Array (`EAHD`/`EAIB`/`EASB`/`EADB`).
 // Multiple `DatasetStreamWriter` instances may be open simultaneously on different datasets of the same `File`.
 class DatasetStreamWriter {
 public:
@@ -382,37 +384,39 @@ public:
 
     [[nodiscard]] Addr dataset_addr() const noexcept;
     [[nodiscard]] const Datatype& datatype() const noexcept KEEL_LIFETIMEBOUND;
-    [[nodiscard]] ArrayRef<u64> frame_dims() const noexcept KEEL_LIFETIMEBOUND;
-    [[nodiscard]] u64 frames_per_chunk() const noexcept;
-    [[nodiscard]] usize frame_byte_size() const noexcept;
-    [[nodiscard]] u64 frames_written() const noexcept;
-    [[nodiscard]] u64 published_frames() const noexcept;
+    [[nodiscard]] ArrayRef<u64> slice_dims() const noexcept KEEL_LIFETIMEBOUND;
+    [[nodiscard]] ArrayRef<u64> chunk_dims() const noexcept KEEL_LIFETIMEBOUND;
+    [[nodiscard]] u64 records_per_chunk() const noexcept;
+    [[nodiscard]] usize record_byte_size() const noexcept;
+    [[nodiscard]] u64 records_written() const noexcept;
+    [[nodiscard]] u64 published_records() const noexcept;
     [[nodiscard]] u64 chunks_written() const noexcept;
     [[nodiscard]] Result<Dataset> dataset() const;
 
-    // Appends `frame_count` frames already encoded in on-disk dataset `Datatype` (`frames_bytes.size() == frame_count * frame_byte_size()`).
-    // Performs 0 heap allocations in steady state (and 0 memory copies when `frames_per_chunk == 1` and unfiltered).
-    [[nodiscard]] Error append_raw(ByteRef frames_bytes, u64 frame_count = 1u);
+    // Appends `record_count` slices already encoded in on-disk dataset `Datatype`
+    // (`raw_records.size() == record_count * record_byte_size()`).
+    // Performs 0 heap allocations in steady state (and 0 memory copies when `records_per_chunk == 1`, untiled, and unfiltered).
+    [[nodiscard]] Error append_raw(ByteRef raw_records, u64 record_count = 1u);
 
-    // Appends `frame_count` frames converting from `mem_type` to on-disk dataset `Datatype` if needed (0 steady-state allocations).
-    [[nodiscard]] Error append(const Datatype& mem_type, ByteRef frames_bytes, u64 frame_count = 1u);
+    // Appends `record_count` slices converting from `mem_type` to on-disk dataset `Datatype` if needed (0 steady-state allocations).
+    [[nodiscard]] Error append(const Datatype& mem_type, ByteRef records, u64 record_count = 1u);
 
-    // Typed convenience wrapper for contiguous scalar/frame buffers (`u8`, `u16`, `i32`, `f32`, `f64`, `u64`, ...).
+    // Typed convenience wrapper for contiguous scalar/slice buffers (`u8`, `u16`, `i32`, `f32`, `f64`, `u64`, ...).
     template <Hdf5Scalar T>
-    [[nodiscard]] Error append_elements(ArrayRef<T> elems, u64 frame_count = 1u) {
+    [[nodiscard]] Error append_elements(ArrayRef<T> elems, u64 record_count = 1u) {
         const ByteRef raw(reinterpret_cast<const u8*>(elems.data()), elems.size() * sizeof(T));
         const Datatype mtype = Datatype::of<T>();
-        return append(mtype, raw, frame_count);
+        return append(mtype, raw, record_count);
     }
 
-    // Publishes all appended frames in crash-atomic SWMR bottom-up order:
+    // Publishes all appended records in crash-atomic SWMR bottom-up order:
     // `chunk data -> EADB/EASB/EAIB/EAHD -> OHDR Dataspace dims[0] -> Superblock eoa` (without calling OS fsync).
     [[nodiscard]] Error checkpoint();
 
     // Performs `checkpoint()` followed by `ReadWriteStore::flush()` (OS file flush).
     [[nodiscard]] Error flush();
 
-    // Finalizes the stream (flushing any partial tail chunk, `ExtensibleArray`, `OHDR`, and `Superblock`) and detaches.
+    // Finalizes the stream (flushing any partial tail chunk-row, `ExtensibleArray`, `OHDR`, and `Superblock`) and detaches.
     [[nodiscard]] Error close();
 
 private:

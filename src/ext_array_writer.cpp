@@ -223,14 +223,22 @@ Error ExtArrayIncrementalWriter::open_or_create(FileState& st, LayoutMessage& lm
         }
     }
 
-    // Pre-reserve steady-state working buffers once so hot-loop `set_chunk` never allocates heap memory!
+    // Pre-reserve steady-state working buffers from exact index parameters
     const usize ib_len = 6u + as<usize>(m_sizeof_addr) + as<usize>(m_idx_blk_elmts) * as<usize>(m_entry_sz) +
                          (m_num_inline_dblk_ptrs + m_num_sblk_ptrs) * as<usize>(m_sizeof_addr) + 4u;
     m_ib_buf.reserve(ib_len);
     const usize page_nelmts = usize{1u} << m_max_dblk_page_bits;
     m_cur_unpaged_db.reserve(6u + m_sizeof_addr + m_arr_off_w + page_nelmts * m_entry_sz + 4u);
     m_cur_page.reserve(page_nelmts * m_entry_sz + 4u);
-    m_cur_sb.reserve(8192u);
+    usize init_sb_cap = 0u;
+    for (usize t = 0u; t < m_num_tiers && t < 16u; ++t) {
+        if (!m_tiers[t].is_inline_dblk) {
+            const usize bm = (m_tiers[t].pages_per_dblk > 0u) ? ((m_tiers[t].pages_per_dblk + 7u) / 8u) : 0u;
+            init_sb_cap = max(init_sb_cap, 6u + m_sizeof_addr + m_arr_off_w +
+                                               as<usize>(m_tiers[t].ndblks) * (bm + m_sizeof_addr) + 4u);
+        }
+    }
+    if (init_sb_cap > 0u) m_cur_sb.reserve(init_sb_cap);
     return Error::ok();
 }
 

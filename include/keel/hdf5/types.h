@@ -16,11 +16,13 @@ inline constexpr usize kMaxRank = 32u;
 
 inline constexpr StaticArray<u8, 8> kSignature{0x89u, 0x48u, 0x44u, 0x46u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
 
-inline constexpr usize kDefaultMaxDecompressBytes = 512ULL * 1024ULL * 1024ULL;
+// 0 = no artificial ceiling (bounded by file size, address space, and allocator).
+// Callers reading untrusted external inputs may set explicit limits in `FileAccessProps`.
+inline constexpr usize kDefaultMaxDecompressBytes = 0u;
 inline constexpr usize kDefaultMaxNestingDepth = 128u;
 inline constexpr usize kDefaultMaxSoftLinkDepth = 32u;
-inline constexpr usize kDefaultMaxChunks = 16ULL * 1024ULL * 1024ULL;
-inline constexpr usize kDefaultChunkCacheBytes = 4ULL * 1024ULL * 1024ULL;
+inline constexpr usize kDefaultMaxChunks = 0u;
+inline constexpr usize kDefaultChunkCacheBytes = 0u;
 inline constexpr usize kDefaultChunkCacheSlots = 521u;
 
 enum class LibVer : u8 {

@@ -39,10 +39,10 @@ void run_stream_case(keel::StringRef label, keel::StringRef file_path, keel::u64
     }
     File f = keel::move(fc.value());
 
-    const keel::u64 fdims[2] = {kH, kW};
+    const keel::u64 sdims[2] = {kH, kW};
     StreamDatasetSpec img_spec{};
-    img_spec.set_frame_dims(keel::ArrayRef<const keel::u64>(fdims, 2u));
-    img_spec.frames_per_chunk = 1u;
+    img_spec.set_slice_dims(keel::ArrayRef<const keel::u64>(sdims, 2u));
+    img_spec.records_per_chunk = 1u;
     img_spec.checkpoint_every_chunks = 100u; // Crash-atomic SWMR checkpoint every 1 second @ 100 fps
     if (use_shuffle_lz4) {
         img_spec.filters.add_shuffle();
@@ -50,7 +50,7 @@ void run_stream_case(keel::StringRef label, keel::StringRef file_path, keel::u64
     }
 
     StreamDatasetSpec ts_spec{};
-    ts_spec.frames_per_chunk = 100u;
+    ts_spec.records_per_chunk = 100u;
     ts_spec.checkpoint_every_chunks = 1u;
 
     auto w_img = f.create_stream_dataset("/frames", Datatype::uint16(), img_spec);
