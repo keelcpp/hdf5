@@ -43,6 +43,16 @@ Error MemoryStore::truncate(u64 new_size) noexcept {
     return Error::ok();
 }
 
+Error MemoryStore::preallocate(u64 total_bytes) noexcept {
+    if (total_bytes > as<u64>(Limits<usize>::kMax)) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
+    if (as<usize>(total_bytes) > m_buf.capacity()) {
+        m_buf.reserve(as<usize>(total_bytes));
+    }
+    return Error::ok();
+}
+
 // ============================================================================
 // FileStore
 // ============================================================================
@@ -131,13 +141,14 @@ Error FileStore::write_at(u64 offset, ByteRef data) noexcept {
 
 Error FileStore::truncate(u64 new_size) noexcept {
     if (!m_writable || !m_file.is_open()) return Error{ErrorCode::PermissionDenied, 0};
-    if (new_size > m_size) {
-        const u8 zero = 0u;
-        KEEL_TRY(write_at(new_size - 1u, ByteRef(&zero, 1u)));
-    } else {
-        m_size = new_size;
-    }
+    KEEL_TRY(m_file.resize(new_size));
+    m_size = new_size;
     return Error::ok();
+}
+
+Error FileStore::preallocate(u64 total_bytes) noexcept {
+    if (!m_writable || !m_file.is_open()) return Error{ErrorCode::PermissionDenied, 0};
+    return m_file.preallocate(total_bytes);
 }
 
 Error FileStore::flush() noexcept {

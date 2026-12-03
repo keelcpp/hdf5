@@ -701,35 +701,50 @@ void store_so_int_u64(u8* p, u32 sz, bool is_be, u64 v) noexcept {
 // Filter 32004: HDF5 Registered LZ4 Filter
 // ============================================================================
 
-[[nodiscard]] Result<Array<u8>> hdf5_lz4_forward(ByteRef src, u32 req_block_size, Allocator* alloc) {
+[[nodiscard]] usize hdf5_lz4_max_encoded_bytes(usize src_size, u32 req_block_size) noexcept {
+    usize block_sz = (req_block_size == 0u || req_block_size > (1u << 30u)) ? (1u << 30u) : as<usize>(req_block_size);
+    if (block_sz > src_size && src_size > 0u) block_sz = src_size;
+    if (block_sz == 0u) block_sz = 1u;
+    const usize nblocks = (src_size == 0u) ? 0u : ((src_size - 1u) / block_sz + 1u);
+    return 12u + nblocks * 4u + compress::lz4_compress_bound(src_size) + nblocks * 16u;
+}
+
+void hdf5_lz4_forward_into(ByteRef src, u32 req_block_size, Array<u8>& dst) {
     usize block_sz = (req_block_size == 0u || req_block_size > (1u << 30u)) ? (1u << 30u) : as<usize>(req_block_size);
     if (block_sz > src.size() && !src.empty()) block_sz = src.size();
     if (block_sz == 0u) block_sz = 1u;
 
-    BinaryBuilder bb(alloc);
-    bb.reserve(12u + compress::lz4_compress_bound(src.size()));
-    bb.write_be64(as<u64>(src.size()));
-    bb.write_be32(as<u32>(block_sz));
+    const usize max_out = hdf5_lz4_max_encoded_bytes(src.size(), req_block_size);
+    dst.resize(max_out);
 
-    Array<u8> tmp(alloc);
-    tmp.resize(compress::lz4_compress_bound(block_sz));
+    write_be64(dst.data(), as<u64>(src.size()));
+    write_be32(dst.data() + 8u, as<u32>(block_sz));
 
     usize pos = 0u;
+    usize out_pos = 12u;
     while (pos < src.size()) {
         const usize chunk_n = min(block_sz, src.size() - pos);
         const ByteRef blk(src.data() + pos, chunk_n);
-        const auto cres = compress::lz4_compress_block_into(blk, tmp.as_mut_ref());
+        const usize bound_n = compress::lz4_compress_bound(chunk_n);
+        const auto cres = compress::lz4_compress_block_into(blk, MutByteRef(dst.data() + out_pos + 4u, bound_n));
         if (cres.is_ok() && *cres < chunk_n) {
-            bb.write_be32(as<u32>(*cres));
-            bb.write_bytes(ByteRef(tmp.data(), *cres));
+            write_be32(dst.data() + out_pos, as<u32>(*cres));
+            out_pos += 4u + *cres;
         } else {
             // HDF5 LZ4 convention: compressed_size == chunk_n means uncompressed raw block
-            bb.write_be32(as<u32>(chunk_n));
-            bb.write_bytes(blk);
+            write_be32(dst.data() + out_pos, as<u32>(chunk_n));
+            mem_copy(dst.data() + out_pos + 4u, blk.data(), chunk_n);
+            out_pos += 4u + chunk_n;
         }
         pos += chunk_n;
     }
-    return bb.take();
+    dst.resize(out_pos);
+}
+
+[[nodiscard]] Result<Array<u8>> hdf5_lz4_forward(ByteRef src, u32 req_block_size, Allocator* alloc) {
+    Array<u8> out(alloc);
+    hdf5_lz4_forward_into(src, req_block_size, out);
+    return out;
 }
 
 [[nodiscard]] Result<Array<u8>> hdf5_lz4_reverse(ByteRef src, usize max_bytes, Allocator* alloc) {
@@ -1027,6 +1042,165 @@ Result<Array<u8>> apply_filters_encode(const FilterPipeline& pl, ByteRef uncompr
         }
     }
     return cur;
+}
+
+void FilterEncodeScratch::preallocate_for_chunk(usize uncomp_chunk_bytes, const FilterPipeline& pl) {
+    if (pl.empty()) return;
+    usize worst = uncomp_chunk_bytes + 64u;
+    for (usize i = 0u; i < pl.filters.size(); ++i) {
+        const FilterSpec& f = pl.filters[i];
+        if (f.id == FilterId::kDeflate) {
+            worst = max(worst, compress::zlib_compress_bound(worst));
+        } else if (f.id == FilterId::kLz4) {
+            const u32 blk_sz = f.cd_values.empty() ? (1u << 30u) : f.cd_values[0];
+            worst = max(worst, hdf5_lz4_max_encoded_bytes(worst, blk_sz));
+        } else if (f.id == FilterId::kFletcher32) {
+            worst += 4u;
+        } else if (f.id == FilterId::kScaleOffset || f.id == FilterId::kNBit) {
+            worst += 64u;
+        }
+    }
+    if (buf_a.capacity() < worst) buf_a.reserve(worst);
+    if (pl.filters.size() >= 2u && buf_b.capacity() < worst) buf_b.reserve(worst);
+}
+
+Result<ByteRef> apply_filters_encode_reusable(const FilterPipeline& pl, ByteRef uncompressed_chunk,
+                                              u32& out_filter_mask, const FileAccessProps& fapl,
+                                              FilterEncodeScratch& ws) {
+    out_filter_mask = 0u;
+    if (pl.empty()) return uncompressed_chunk;
+    if (pl.filters.size() > 32u) return Error{ErrorCode::InvalidArgument, 0};
+
+    ByteRef cur_view = uncompressed_chunk;
+    usize active_slot = 2u; // 2 = uncompressed_chunk, 0 = ws.buf_a, 1 = ws.buf_b
+
+    auto pick_dst = [&]() noexcept -> Pair<Array<u8>*, usize> {
+        if (active_slot == 0u) return make_pair(&ws.buf_b, usize{1u});
+        return make_pair(&ws.buf_a, usize{0u});
+    };
+
+    for (usize idx = 0u; idx < pl.filters.size(); ++idx) {
+        const FilterSpec& f = pl.filters[idx];
+
+        if (f.id == FilterId::kShuffle) {
+            const u32 elem_sz = f.cd_values.empty() ? 1u : f.cd_values[0];
+            auto [dst, next_slot] = pick_dst();
+            dst->resize(cur_view.size());
+            if (!cur_view.empty()) {
+                shuffle_forward_simd(cur_view, elem_sz, dst->data());
+            }
+            active_slot = next_slot;
+            cur_view = dst->as_ref();
+        } else if (f.id == FilterId::kLz4) {
+            const u32 blk_sz = f.cd_values.empty() ? (1u << 30u) : f.cd_values[0];
+            auto [dst, next_slot] = pick_dst();
+            hdf5_lz4_forward_into(cur_view, blk_sz, *dst);
+            active_slot = next_slot;
+            cur_view = dst->as_ref();
+        } else if (f.id == FilterId::kDeflate) {
+            const i32 level = f.cd_values.empty() ? 6 : as<i32>(min(f.cd_values[0], u32{9u}));
+            auto [dst, next_slot] = pick_dst();
+            const usize bound = compress::zlib_compress_bound(cur_view.size());
+            dst->resize(bound);
+            ArenaTemp scratch = get_scratch(dst->allocator());
+            const auto cres = compress::zlib_compress_into(cur_view, level, dst->as_mut_ref(), scratch.allocator());
+            if (!cres.is_ok()) {
+                if ((f.flags & FilterFlags::kOptional) != 0u) {
+                    out_filter_mask |= (1u << as<u32>(idx));
+                } else {
+                    return cres.error();
+                }
+            } else if ((f.flags & FilterFlags::kOptional) != 0u && *cres >= cur_view.size()) {
+                out_filter_mask |= (1u << as<u32>(idx));
+            } else {
+                dst->resize(*cres);
+                active_slot = next_slot;
+                cur_view = dst->as_ref();
+            }
+        } else if (f.id == FilterId::kFletcher32) {
+            const u32 csum = fletcher32_hdf5(cur_view);
+            if (active_slot == 0u || active_slot == 1u) {
+                Array<u8>& cur_arr = (active_slot == 0u) ? ws.buf_a : ws.buf_b;
+                const usize old_sz = cur_arr.size();
+                cur_arr.resize(old_sz + 4u);
+                write_le32(cur_arr.data() + old_sz, csum);
+                cur_view = cur_arr.as_ref();
+            } else {
+                ws.buf_a.resize(cur_view.size() + 4u);
+                if (!cur_view.empty()) mem_copy(ws.buf_a.data(), cur_view.data(), cur_view.size());
+                write_le32(ws.buf_a.data() + cur_view.size(), csum);
+                active_slot = 0u;
+                cur_view = ws.buf_a.as_ref();
+            }
+        } else if (f.id == FilterId::kNBit) {
+            ArenaTemp scratch = get_scratch(ws.buf_a.allocator());
+            auto res = nbit_forward(cur_view, f.cd_values.as_ref(), scratch.allocator());
+            if (res.is_err()) {
+                if ((f.flags & FilterFlags::kOptional) != 0u) {
+                    out_filter_mask |= (1u << as<u32>(idx));
+                } else {
+                    return res.error();
+                }
+            } else {
+                auto [dst, next_slot] = pick_dst();
+                dst->resize(res->size());
+                if (!res->empty()) mem_copy(dst->data(), res->data(), res->size());
+                active_slot = next_slot;
+                cur_view = dst->as_ref();
+            }
+        } else if (f.id == FilterId::kScaleOffset) {
+            ArenaTemp scratch = get_scratch(ws.buf_a.allocator());
+            auto res = scaleoffset_forward(cur_view, f.cd_values.as_ref(), scratch.allocator());
+            if (res.is_err()) {
+                if ((f.flags & FilterFlags::kOptional) != 0u) {
+                    out_filter_mask |= (1u << as<u32>(idx));
+                } else {
+                    return res.error();
+                }
+            } else {
+                auto [dst, next_slot] = pick_dst();
+                dst->resize(res->size());
+                if (!res->empty()) mem_copy(dst->data(), res->data(), res->size());
+                active_slot = next_slot;
+                cur_view = dst->as_ref();
+            }
+        } else {
+            bool handled = false;
+            if (fapl.filter_registry) {
+                const auto entries = fapl.filter_registry->entries();
+                for (usize k = 0u; k < entries.size(); ++k) {
+                    if (entries[k].id == f.id) {
+                        ArenaTemp scratch = get_scratch(ws.buf_a.allocator());
+                        auto res = entries[k].fn(false, f.flags, f.cd_values.as_ref(), cur_view, scratch.allocator());
+                        if (res.is_err()) {
+                            if ((f.flags & FilterFlags::kOptional) != 0u) {
+                                out_filter_mask |= (1u << as<u32>(idx));
+                            } else {
+                                return res.error();
+                            }
+                        } else {
+                            auto [dst, next_slot] = pick_dst();
+                            dst->resize(res->size());
+                            if (!res->empty()) mem_copy(dst->data(), res->data(), res->size());
+                            active_slot = next_slot;
+                            cur_view = dst->as_ref();
+                        }
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if (!handled) {
+                if ((f.flags & FilterFlags::kOptional) != 0u) {
+                    out_filter_mask |= (1u << as<u32>(idx));
+                } else {
+                    return Error{ErrorCode::NotSupported, 0};
+                }
+            }
+        }
+    }
+
+    return cur_view;
 }
 
 } // namespace keel::hdf5::detail

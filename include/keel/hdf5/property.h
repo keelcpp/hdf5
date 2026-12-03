@@ -30,6 +30,7 @@ struct FileAccessProps {
     usize max_decompress_bytes = kDefaultMaxDecompressBytes;
     usize max_nesting_depth = kDefaultMaxNestingDepth;
     usize max_chunks = kDefaultMaxChunks;
+    u64 prealloc_window_bytes = 0u; // Rolling OS file preallocation step (e.g., 256ULL << 20); 0 = disabled
     const FilterRegistry* filter_registry = nullptr;
 };
 
@@ -127,6 +128,27 @@ struct DatasetTransferProps {
 
 struct AttributeCreateProps {
     CharEncoding char_encoding = CharEncoding::Utf8;
+};
+
+// Configuration for O(1) deterministic continuous streaming datasets (`DatasetStreamWriter` + Layout v4 `ExtensibleArray`).
+// Frame dimensions specify the fixed inner dimensions per record (`{1024, 1024}` -> dataset shape `{0, 1024, 1024}`
+// with `max_dims = {kUnlimitedDim, 1024, 1024}`; empty `frame_dims` -> 1D stream `{0}` with `max_dims = {kUnlimitedDim}`).
+struct StreamDatasetSpec {
+    SmallArray<u64, 4> frame_dims;
+    u64 frames_per_chunk = 1u;
+    FilterPipeline filters;
+    Array<u8> fill_value;
+    bool has_explicit_fill_value = false;
+    u64 prealloc_window_bytes = 0u;   // Rolling OS file preallocation step; 0 = inherit `FileAccessProps::prealloc_window_bytes`
+    u64 checkpoint_every_chunks = 0u; // 0 = manual `checkpoint()`/`flush()`/`close()`; >0 = automatic SWMR checkpoint every N chunks
+
+    StreamDatasetSpec() noexcept = default;
+    explicit StreamDatasetSpec(Allocator* alloc) noexcept
+        : frame_dims(alloc), filters(alloc), fill_value(alloc) {}
+
+    [[nodiscard]] StreamDatasetSpec clone(Allocator* alloc = nullptr) const;
+    void set_frame_dims(ArrayRef<u64> dims);
+    void set_fill_value_bytes(ByteRef raw_val);
 };
 
 } // namespace keel::hdf5

@@ -13,6 +13,8 @@
 
 namespace keel::hdf5::detail {
 
+struct DatasetStreamState;
+
 struct FileState {
     Allocator* alloc = nullptr;
     OpenMode mode = OpenMode::ReadOnly;
@@ -34,18 +36,37 @@ struct FileState {
     // Mutable write-engine state
     Addr active_gcol_addr = kUndefAddr;
     bool superblock_dirty = false;
+    u64 active_prealloc_window = 0u;
+    u64 preallocated_until = 0u;
+    u64 ohdr_mutation_epoch = 0u;
+    SmallArray<DatasetStreamState*, 8> active_streams;
 
     Array<ErrorEntry> errors;
 
     explicit FileState(Allocator* a) noexcept
-        : alloc(resolve_alloc(a)), gcol_cache(resolve_alloc(a)), errors(resolve_alloc(a)) {}
+        : alloc(resolve_alloc(a)), gcol_cache(resolve_alloc(a)), active_streams(resolve_alloc(a)),
+          errors(resolve_alloc(a)) {}
 
     ~FileState() noexcept {
         if (can_write()) {
             (void)flush_superblock();
+            if (preallocated_until > sb.eoa) {
+                (void)store->truncate(sb.eoa);
+            }
             (void)store->flush();
         }
     }
+
+    void request_prealloc_window(u64 window_bytes) noexcept {
+        if (window_bytes > active_prealloc_window) {
+            active_prealloc_window = window_bytes;
+        }
+    }
+
+    [[nodiscard]] bool has_active_stream(Addr dset_addr) const noexcept;
+    void register_stream(DatasetStreamState* s);
+    void unregister_stream(DatasetStreamState* s) noexcept;
+    [[nodiscard]] Error checkpoint_active_streams();
 
     [[nodiscard]] const ByteReader& reader() const noexcept { return *store; }
     [[nodiscard]] bool can_write() const noexcept { return store && store->is_writable() && mode == OpenMode::ReadWrite; }

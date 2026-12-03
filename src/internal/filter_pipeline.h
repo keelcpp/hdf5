@@ -17,9 +17,25 @@ namespace keel::hdf5::detail {
                                                      usize expected_uncompressed_bytes, const FileAccessProps& fapl,
                                                      Allocator* alloc = nullptr);
 
+// Reusable ping-pong buffer workspace for zero-allocation chunk encoding in streaming writers.
+struct FilterEncodeScratch {
+    Array<u8> buf_a;
+    Array<u8> buf_b;
+
+    explicit FilterEncodeScratch(Allocator* alloc = nullptr) noexcept : buf_a(alloc), buf_b(alloc) {}
+
+    void preallocate_for_chunk(usize uncomp_chunk_bytes, const FilterPipeline& pl);
+};
+
 // Runs the forward filter pipeline (0..N-1), setting `out_filter_mask` bits for skipped optional filters.
 [[nodiscard]] Result<Array<u8>> apply_filters_encode(const FilterPipeline& pl, ByteRef uncompressed_chunk,
                                                      u32& out_filter_mask, const FileAccessProps& fapl,
                                                      Allocator* alloc = nullptr);
+
+// Zero-allocation forward filter pipeline returning a `ByteRef` pointing into `uncompressed_chunk` (if unfiltered or
+// all optional filters skipped) or into `ws.buf_a` / `ws.buf_b`. Valid until `ws` is reused or destroyed.
+[[nodiscard]] Result<ByteRef> apply_filters_encode_reusable(const FilterPipeline& pl, ByteRef uncompressed_chunk,
+                                                            u32& out_filter_mask, const FileAccessProps& fapl,
+                                                            FilterEncodeScratch& ws);
 
 } // namespace keel::hdf5::detail

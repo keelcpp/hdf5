@@ -654,10 +654,422 @@ void test_simd_shuffle_deflate_and_lz4_roundtrips() {
     CHECK(keel::mem_eq(lz4_out->data(), f64_in.data(), f64_in.size() * 8u));
 }
 
+struct CountingAllocCtx {
+    keel::Allocator* upstream = nullptr;
+    keel::u64 alloc_calls = 0u;
+    keel::u64 realloc_calls = 0u;
+
+    static void* do_alloc(void* ctx, keel::usize sz, keel::usize al) noexcept {
+        auto* self = static_cast<CountingAllocCtx*>(ctx);
+        ++self->alloc_calls;
+        return self->upstream->alloc(self->upstream->ctx, sz, al);
+    }
+
+    static void* do_realloc(void* ctx, void* p, keel::usize old_sz, keel::usize new_sz, keel::usize al) noexcept {
+        auto* self = static_cast<CountingAllocCtx*>(ctx);
+        ++self->realloc_calls;
+        return self->upstream->realloc(self->upstream->ctx, p, old_sz, new_sz, al);
+    }
+
+    static void do_free(void* ctx, void* p, keel::usize sz, keel::usize al) noexcept {
+        auto* self = static_cast<CountingAllocCtx*>(ctx);
+        self->upstream->free(self->upstream->ctx, p, sz, al);
+    }
+
+    [[nodiscard]] keel::Allocator make_allocator() noexcept {
+        keel::Allocator a{};
+        a.alloc = &do_alloc;
+        a.realloc = &do_realloc;
+        a.free = &do_free;
+        a.ctx = this;
+        return a;
+    }
+};
+
+void test_stream_writer_zero_alloc_hot_loop() {
+    using namespace keel::hdf5;
+
+    // Warm thread-local scratch arena once before counting heap allocations
+    {
+        keel::ArenaTemp warm = keel::get_scratch();
+        (void)warm;
+    }
+
+    CountingAllocCtx actx{keel::default_allocator(), 0u, 0u};
+    keel::Allocator counting_alloc = actx.make_allocator();
+
+    keel::Array<keel::u8> pre_backing(&counting_alloc);
+    pre_backing.reserve(24ULL * 1024ULL * 1024ULL);
+    auto ms = keel::make_unique_in<MemoryStore>(&counting_alloc, keel::move(pre_backing));
+
+    FileCreateProps fcpl{};
+    FileAccessProps fapl{};
+    fapl.prealloc_window_bytes = 16ULL * 1024ULL * 1024ULL;
+
+    auto fc = File::create_in_store(keel::move(ms), fcpl, fapl, &counting_alloc);
+    CHECK(fc.is_ok());
+    File f = keel::move(fc.value());
+
+    const keel::u64 fdims[2] = {64u, 64u}; // 64x64 u16 = 8 KiB/frame
+    StreamDatasetSpec spec_raw(&counting_alloc);
+    spec_raw.set_frame_dims(keel::ArrayRef<const keel::u64>(fdims, 2u));
+    spec_raw.frames_per_chunk = 1u;
+    spec_raw.checkpoint_every_chunks = 64u;
+
+    StreamDatasetSpec spec_lz4(&counting_alloc);
+    spec_lz4.set_frame_dims(keel::ArrayRef<const keel::u64>(fdims, 2u));
+    spec_lz4.frames_per_chunk = 1u;
+    spec_lz4.filters.add_shuffle();
+    spec_lz4.filters.add_lz4();
+    spec_lz4.filters.add_fletcher32();
+    spec_lz4.checkpoint_every_chunks = 64u;
+
+    auto w_raw = f.create_stream_dataset("/raw_stream", Datatype::uint16(), spec_raw);
+    auto w_lz4 = f.create_stream_dataset("/lz4_stream", Datatype::uint16(), spec_lz4);
+    CHECK(w_raw.is_ok());
+    CHECK(w_lz4.is_ok());
+
+    keel::Array<keel::u16> frame_buf;
+    frame_buf.resize(64u * 64u);
+    for (keel::usize i = 0u; i < frame_buf.size(); ++i) {
+        frame_buf[i] = keel::as<keel::u16>((i * 17u + 3u) & 0x0FFFu);
+    }
+    const keel::ByteRef frame_bytes(reinterpret_cast<const keel::u8*>(frame_buf.data()), frame_buf.size() * 2u);
+
+    // Reset allocation counters right before the 300-frame hot loop (crosses EAIB -> inline EADB -> EASB EADB + checkpoints!)
+    actx.alloc_calls = 0u;
+    actx.realloc_calls = 0u;
+
+    for (keel::u32 k = 0u; k < 300u; ++k) {
+        frame_buf[0] = keel::as<keel::u16>(k);
+        CHECK(w_raw->append_raw(frame_bytes, 1u).is_ok());
+        CHECK(w_lz4->append_raw(frame_bytes, 1u).is_ok());
+    }
+    CHECK(w_raw->checkpoint().is_ok());
+    CHECK(w_lz4->checkpoint().is_ok());
+
+    // Strict zero-heap-allocation guarantee across all 300 frames + EASB/EADB allocations + checkpoints!
+    CHECK(actx.alloc_calls == 0u);
+    CHECK(actx.realloc_calls == 0u);
+
+    CHECK(w_raw->close().is_ok());
+    CHECK(w_lz4->close().is_ok());
+    CHECK(f.close().is_ok());
+}
+
+void test_extensible_array_50k_chunks_paged_tiers() {
+    using namespace keel::hdf5;
+
+    // 50,000 chunks crosses EAIB (0..3), inline unpaged EADB (4..195), EASB unpaged EADB (196..46,787),
+    // AND multi-page EADB tiers (> 46,788, with 1024-entry pages + MSB page-init bitmaps inside EASB)!
+    keel::Array<keel::u8> backing;
+    backing.reserve(2ULL * 1024ULL * 1024ULL);
+    auto ms = keel::make_unique<MemoryStore>(keel::move(backing));
+    MemoryStore* raw_ms = ms.get();
+
+    auto fc = File::create_in_store(keel::move(ms));
+    CHECK(fc.is_ok());
+    File f = keel::move(fc.value());
+
+    StreamDatasetSpec spec{};
+    spec.frames_per_chunk = 1u;
+    auto sw = f.create_stream_dataset("/paged_50k", Datatype::uint32(), spec);
+    CHECK(sw.is_ok());
+
+    constexpr keel::u64 kTotal = 50000u;
+    for (keel::u64 i = 0u; i < kTotal; ++i) {
+        const keel::u32 v = keel::as<keel::u32>(i * 2654435761ULL ^ 0xA5A55A5Au);
+        CHECK(sw->append_elements(keel::ArrayRef<const keel::u32>(&v, 1u), 1u).is_ok());
+    }
+    CHECK(sw->frames_written() == kTotal);
+    CHECK(sw->close().is_ok());
+    CHECK(f.flush().is_ok());
+
+    // Read back all 50,000 chunks and verify every element + hyperslab across the paged EADB boundary (46,788)
+    {
+        auto ro = File::open_bytes(raw_ms->bytes());
+        CHECK(ro.is_ok());
+        auto ds = ro->open_dataset("/paged_50k");
+        CHECK(ds.is_ok());
+        auto info = ds->info();
+        CHECK(info.is_ok() && info->chunk_index_type == ChunkIndexType::ExtensibleArray);
+
+        auto all = ds->read_all(Datatype::uint32());
+        CHECK(all.is_ok() && all->size() == kTotal * 4u);
+        if (all.is_ok() && all->size() == kTotal * 4u) {
+            const auto* vals = reinterpret_cast<const keel::u32*>(all->data());
+            bool all_match = true;
+            for (keel::u64 i = 0u; i < kTotal; ++i) {
+                const keel::u32 exp = keel::as<keel::u32>(i * 2654435761ULL ^ 0xA5A55A5Au);
+                if (vals[i] != exp) {
+                    all_match = false;
+                    break;
+                }
+            }
+            CHECK(all_match);
+        }
+
+        auto fsp = ds->dataspace();
+        CHECK(fsp.is_ok());
+        const keel::u64 start = 46780u;
+        const keel::u64 count = 1200u;
+        CHECK(fsp->select_hyperslab(SelectOp::Set, keel::ArrayRef<const keel::u64>(&start, 1u), {},
+                                    keel::ArrayRef<const keel::u64>(&count, 1u), {})
+                  .is_ok());
+        auto msp = Dataspace::simple(keel::ArrayRef<const keel::u64>(&count, 1u));
+        keel::Array<keel::u32> sub;
+        sub.resize(keel::as<keel::usize>(count));
+        CHECK(ds->read(Datatype::uint32(), *msp, *fsp,
+                       keel::MutByteRef(reinterpret_cast<keel::u8*>(sub.data()), sub.size() * 4u))
+                  .is_ok());
+        bool slice_ok = true;
+        for (keel::u64 k = 0u; k < count; ++k) {
+            const keel::u32 exp = keel::as<keel::u32>((start + k) * 2654435761ULL ^ 0xA5A55A5Au);
+            if (sub[keel::as<keel::usize>(k)] != exp) {
+                slice_ok = false;
+                break;
+            }
+        }
+        CHECK(slice_ok);
+    }
+
+    // Also test O(1) random single-chunk overwrite via `Dataset::write` and shrink via `Dataset::set_extent`
+    {
+        auto ds_rw = f.open_dataset("/paged_50k");
+        CHECK(ds_rw.is_ok());
+        auto fsp = ds_rw->dataspace();
+        const keel::u64 pos = 48500u;
+        const keel::u64 one = 1u;
+        CHECK(fsp->select_hyperslab(SelectOp::Set, keel::ArrayRef<const keel::u64>(&pos, 1u), {},
+                                    keel::ArrayRef<const keel::u64>(&one, 1u), {})
+                  .is_ok());
+        auto msp = Dataspace::simple(keel::ArrayRef<const keel::u64>(&one, 1u));
+        const keel::u32 patched = 0xDEADBEEFu;
+        CHECK(ds_rw->write(Datatype::uint32(), *msp, *fsp,
+                           keel::ByteRef(reinterpret_cast<const keel::u8*>(&patched), 4u))
+                  .is_ok());
+
+        const keel::u64 shrunk = 49000u;
+        CHECK(ds_rw->set_extent(keel::ArrayRef<const keel::u64>(&shrunk, 1u)).is_ok());
+        CHECK(f.close().is_ok());
+
+        auto ro2 = File::open_bytes(raw_ms->bytes());
+        CHECK(ro2.is_ok());
+        auto ds2 = ro2->open_dataset("/paged_50k");
+        CHECK(ds2.is_ok());
+        auto sp2 = ds2->dataspace();
+        CHECK(sp2.is_ok() && sp2->dims()[0] == shrunk);
+        auto b2 = ds2->read_all(Datatype::uint32());
+        CHECK(b2.is_ok() && b2->size() == shrunk * 4u);
+        if (b2.is_ok() && b2->size() == shrunk * 4u) {
+            const auto* vals = reinterpret_cast<const keel::u32*>(b2->data());
+            CHECK(vals[48500] == 0xDEADBEEFu);
+            CHECK(vals[48499] == keel::as<keel::u32>(48499ULL * 2654435761ULL ^ 0xA5A55A5Au));
+        }
+    }
+}
+
+void test_multistream_crash_checkpoint_and_resume(keel::StringRef out_dir) {
+    using namespace keel::hdf5;
+
+    const keel::PathBuf path = keel::path_join_buf(out_dir, "keel_multistream_capture.h5");
+    const keel::PathBuf crash_path = keel::path_join_buf(out_dir, "keel_multistream_crash_snap.h5");
+
+    constexpr keel::usize kH = 48u;
+    constexpr keel::usize kW = 64u;
+    constexpr keel::usize kPix = kH * kW;
+
+    {
+        FileCreateProps fcpl{};
+        FileAccessProps fapl{};
+        fapl.prealloc_window_bytes = 2ULL * 1024ULL * 1024ULL;
+        auto fc = File::create(path.as_ref(), CreateMode::Truncate, fcpl, fapl);
+        CHECK(fc.is_ok());
+        File f = keel::move(fc.value());
+
+        LinkCreateProps lcpl{};
+        lcpl.create_intermediate_groups = true;
+
+        const keel::u64 fdims[2] = {kH, kW};
+        StreamDatasetSpec img_spec{};
+        img_spec.set_frame_dims(keel::ArrayRef<const keel::u64>(fdims, 2u));
+        img_spec.frames_per_chunk = 1u;
+        img_spec.filters.add_shuffle();
+        img_spec.filters.add_lz4();
+
+        StreamDatasetSpec ts_spec{};
+        ts_spec.frames_per_chunk = 8u; // Deliberately multi-frame chunk to test partial-chunk checkpoint & resume!
+        const keel::u64 ts_fill = 0xFFFFFFFFFFFFFFFFULL;
+        ts_spec.set_fill_value_bytes(keel::ByteRef(reinterpret_cast<const keel::u8*>(&ts_fill), 8u));
+
+        auto w_img = f.create_stream_dataset("/cam0/frames", Datatype::uint16(), img_spec, lcpl);
+        auto w_ts = f.create_stream_dataset("/cam0/timestamps_ns", Datatype::uint64(), ts_spec, lcpl);
+        CHECK(w_img.is_ok());
+        CHECK(w_ts.is_ok());
+
+        // Duplicate concurrent stream writer or stateless `Dataset::write` on an active stream MUST be rejected!
+        auto ds_img_dup = f.open_dataset("/cam0/frames");
+        CHECK(ds_img_dup.is_ok());
+        CHECK(ds_img_dup->open_stream_writer().is_err());
+        const keel::u64 bad_ext[3] = {5u, kH, kW};
+        CHECK(ds_img_dup->set_extent(keel::ArrayRef<const keel::u64>(bad_ext, 3u)).is_err());
+
+        keel::Array<keel::u16> img;
+        img.resize(kPix);
+
+        // Write 10 frames (timestamps has 1 full chunk of 8 + 2 frames in partial tail!) and call `f.flush()`
+        for (keel::u64 n = 0u; n < 10u; ++n) {
+            for (keel::usize p = 0u; p < kPix; ++p) {
+                img[p] = keel::as<keel::u16>((n * 1000u + p) & 0xFFFFu);
+            }
+            const keel::u64 ts = 1000000000ULL + n * 10000000ULL;
+            CHECK(w_img->append_elements<keel::u16>(img.as_ref(), 1u).is_ok());
+            CHECK(w_ts->append_elements<keel::u64>(keel::ArrayRef<const keel::u64>(&ts, 1u), 1u).is_ok());
+        }
+
+        CHECK(f.flush().is_ok());
+        CHECK(w_img->published_frames() == 10u);
+        CHECK(w_ts->published_frames() == 10u);
+
+        // Copy raw file bytes on disk RIGHT NOW while writers are still open (simulating abrupt power loss / kill -9!)
+        auto raw_disk = keel::fs_read_file(path.as_ref());
+        CHECK(raw_disk.is_ok());
+        CHECK(keel::fs_write_file(crash_path.as_ref(), raw_disk->as_ref()).is_ok());
+
+        // Attach metadata attribute mid-stream (exercises `ohdr_mutation_epoch` resynchronization!)
+        auto ds_handle = w_img->dataset();
+        CHECK(ds_handle.is_ok());
+        auto exp_attr = ds_handle->create_attribute("exposure_us", Datatype::uint32(), Dataspace::scalar());
+        CHECK(exp_attr.is_ok());
+        const keel::u32 exp_us = 2500u;
+        CHECK(exp_attr->write_from(Datatype::uint32(), keel::ByteRef(reinterpret_cast<const keel::u8*>(&exp_us), 4u))
+                  .is_ok());
+
+        // Write 5 more frames (total 15: timestamps is still partial chunk 7/8!) and close cleanly
+        for (keel::u64 n = 10u; n < 15u; ++n) {
+            for (keel::usize p = 0u; p < kPix; ++p) {
+                img[p] = keel::as<keel::u16>((n * 1000u + p) & 0xFFFFu);
+            }
+            const keel::u64 ts = 1000000000ULL + n * 10000000ULL;
+            CHECK(w_img->append_elements<keel::u16>(img.as_ref(), 1u).is_ok());
+            CHECK(w_ts->append_elements<keel::u64>(keel::ArrayRef<const keel::u64>(&ts, 1u), 1u).is_ok());
+        }
+        CHECK(w_img->close().is_ok());
+        CHECK(w_ts->close().is_ok());
+        CHECK(f.close().is_ok());
+    }
+
+    // 1. Verify simulated crash snapshot has all 10 frames and 10 timestamps intact!
+    {
+        auto fc_snap = File::open(crash_path.as_ref());
+        CHECK(fc_snap.is_ok());
+        auto d_img = fc_snap->open_dataset("/cam0/frames");
+        auto d_ts = fc_snap->open_dataset("/cam0/timestamps_ns");
+        CHECK(d_img.is_ok() && d_ts.is_ok());
+        CHECK(d_img->dataspace()->dims()[0] == 10u);
+        CHECK(d_ts->dataspace()->dims()[0] == 10u);
+
+        auto ts_b = d_ts->read_all(Datatype::uint64());
+        CHECK(ts_b.is_ok() && ts_b->size() == 10u * 8u);
+        if (ts_b.is_ok() && ts_b->size() == 10u * 8u) {
+            const auto* tv = reinterpret_cast<const keel::u64*>(ts_b->data());
+            for (keel::u64 n = 0u; n < 10u; ++n) {
+                CHECK(tv[n] == 1000000000ULL + n * 10000000ULL);
+            }
+        }
+    }
+
+    // 2. Reopen in ReadWrite mode, resume BOTH streams (including partial 7/8 timestamp chunk!) to 21 frames + `Dataset::append` to 23!
+    {
+        auto rw = File::open(path.as_ref(), OpenMode::ReadWrite);
+        CHECK(rw.is_ok());
+        auto d_img = rw->open_dataset("/cam0/frames");
+        auto d_ts = rw->open_dataset("/cam0/timestamps_ns");
+        CHECK(d_img.is_ok() && d_ts.is_ok());
+
+        auto w_img = d_img->open_stream_writer();
+        auto w_ts = d_ts->open_stream_writer();
+        CHECK(w_img.is_ok() && w_ts.is_ok());
+        CHECK(w_img->frames_written() == 15u);
+        CHECK(w_ts->frames_written() == 15u);
+
+        keel::Array<keel::u16> img;
+        img.resize(kPix);
+        for (keel::u64 n = 15u; n < 21u; ++n) {
+            for (keel::usize p = 0u; p < kPix; ++p) {
+                img[p] = keel::as<keel::u16>((n * 1000u + p) & 0xFFFFu);
+            }
+            const keel::u64 ts = 1000000000ULL + n * 10000000ULL;
+            CHECK(w_img->append_elements<keel::u16>(img.as_ref(), 1u).is_ok());
+            CHECK(w_ts->append_elements<keel::u64>(keel::ArrayRef<const keel::u64>(&ts, 1u), 1u).is_ok());
+        }
+        CHECK(w_img->close().is_ok());
+        CHECK(w_ts->close().is_ok());
+
+        // Also test convenience `Dataset::append` for 2 extra frames (21..22 -> total 23)
+        keel::Array<keel::u16> two_imgs;
+        two_imgs.resize(2u * kPix);
+        keel::u64 two_ts[2] = {1000000000ULL + 21ULL * 10000000ULL, 1000000000ULL + 22ULL * 10000000ULL};
+        for (keel::u64 k = 0u; k < 2u; ++k) {
+            for (keel::usize p = 0u; p < kPix; ++p) {
+                two_imgs[keel::as<keel::usize>(k) * kPix + p] =
+                    keel::as<keel::u16>(((21u + k) * 1000u + p) & 0xFFFFu);
+            }
+        }
+        CHECK(d_img->append(Datatype::uint16(),
+                            keel::ByteRef(reinterpret_cast<const keel::u8*>(two_imgs.data()), two_imgs.size() * 2u), 2u)
+                  .is_ok());
+        CHECK(d_ts->append(Datatype::uint64(), keel::ByteRef(reinterpret_cast<const keel::u8*>(two_ts), sizeof(two_ts)),
+                           2u)
+                  .is_ok());
+        CHECK(rw->close().is_ok());
+    }
+
+    // 3. Final readback verification of all 23 frames, 23 timestamps, and mid-stream attribute!
+    {
+        auto ro = File::open(path.as_ref());
+        CHECK(ro.is_ok());
+        auto d_img = ro->open_dataset("/cam0/frames");
+        auto d_ts = ro->open_dataset("/cam0/timestamps_ns");
+        CHECK(d_img.is_ok() && d_ts.is_ok());
+        CHECK(d_img->dataspace()->dims()[0] == 23u);
+        CHECK(d_ts->dataspace()->dims()[0] == 23u);
+
+        auto attr = d_img->open_attribute("exposure_us");
+        CHECK(attr.is_ok());
+        keel::u32 exp_got = 0u;
+        CHECK(attr->read_into(Datatype::uint32(), keel::MutByteRef(reinterpret_cast<keel::u8*>(&exp_got), 4u)).is_ok());
+        CHECK(exp_got == 2500u);
+
+        auto img_b = d_img->read_all(Datatype::uint16());
+        auto ts_b = d_ts->read_all(Datatype::uint64());
+        CHECK(img_b.is_ok() && img_b->size() == 23u * kPix * 2u);
+        CHECK(ts_b.is_ok() && ts_b->size() == 23u * 8u);
+        if (img_b.is_ok() && ts_b.is_ok()) {
+            const auto* iv = reinterpret_cast<const keel::u16*>(img_b->data());
+            const auto* tv = reinterpret_cast<const keel::u64*>(ts_b->data());
+            bool ok = true;
+            for (keel::u64 n = 0u; n < 23u; ++n) {
+                if (tv[n] != 1000000000ULL + n * 10000000ULL) ok = false;
+                for (keel::usize p = 0u; p < kPix; ++p) {
+                    if (iv[keel::as<keel::usize>(n) * kPix + p] != keel::as<keel::u16>((n * 1000u + p) & 0xFFFFu)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            CHECK(ok);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    keel::StringRef out_dir = "/tmp";
+    auto sys_tmp = keel::fs_temp_dir();
+    keel::PathBuf default_out = sys_tmp.is_ok() ? keel::path_join_buf(sys_tmp->as_ref(), "keel_hdf5_test_out")
+                                                : keel::PathBuf::from("/tmp");
+    keel::StringRef out_dir = default_out.as_ref();
     keel::StringRef m2_dir = "/home/user/.gemini/antigravity/brain/b0908fe7-149b-439a-9125-e8f0caa8454e/scratch/m2_corpus";
     if (argc > 1 && argv[1] != nullptr) {
         out_dir = keel::StringRef(argv[1]);
@@ -672,6 +1084,9 @@ int main(int argc, char** argv) {
     test_v3_layout_v4_set_extent_rmw_and_vds(out_dir);
     test_modify_matlab_file_in_place(m2_dir, out_dir);
     test_simd_shuffle_deflate_and_lz4_roundtrips();
+    test_stream_writer_zero_alloc_hot_loop();
+    test_extensible_array_50k_chunks_paged_tiers();
+    test_multistream_crash_checkpoint_and_resume(out_dir);
 
     if (g_failures != 0) {
         keel::println("test_hdf5_write FAILED with {} error(s).", g_failures);

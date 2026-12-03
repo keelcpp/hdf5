@@ -2,6 +2,7 @@
 
 #include "internal/binary_io.h"
 #include "internal/checksum.h"
+#include "internal/ext_array_writer.h"
 #include "internal/file_state.h"
 #include "internal/filter_pipeline.h"
 #include "internal/type_codec.h"
@@ -616,9 +617,22 @@ Result<Dataset> Group::create_dataset(StringRef path, const Datatype& type, cons
             lm.data_addr = kUndefAddr;
         } else if (dcpl.alloc_time == AllocTime::Early && tot_b > 0u) {
             KEEL_TRY_ASSIGN(lm.data_addr, m_state->alloc_space(tot_b));
-            if (has_explicit_fill && disk_elem_sz > 0u) {
-                KEEL_TRY_ASSIGN(const u64 foff, m_state->sb.to_file_offset(lm.data_addr));
-                const usize batch = min(as<usize>(*numel), usize{4096u});
+            KEEL_TRY_ASSIGN(const u64 foff, m_state->sb.to_file_offset(lm.data_addr));
+            bool zero_fill = !has_explicit_fill;
+            if (has_explicit_fill) {
+                zero_fill = true;
+                for (usize i = 0u; i < disk_fill.size(); ++i) {
+                    if (disk_fill[i] != 0u) {
+                        zero_fill = false;
+                        break;
+                    }
+                }
+            }
+            if (zero_fill) {
+                KEEL_TRY(m_state->store->truncate(foff + tot_b));
+            } else if (disk_elem_sz > 0u) {
+                const usize target_batch = max(usize{1u}, usize{262144u} / as<usize>(disk_elem_sz));
+                const usize batch = min(as<usize>(*numel), target_batch);
                 Array<u8> fblk(scratch.allocator());
                 fblk.resize(batch * disk_elem_sz);
                 for (usize i = 0u; i < batch; ++i) {
@@ -647,9 +661,14 @@ Result<Dataset> Group::create_dataset(StringRef path, const Datatype& type, cons
         if (use_v4_layout) {
             bool fixed_max = !space_has_unlimited(space);
             bool single_chunk = fixed_max;
+            bool dim0_extensible = (space.max_dims()[0] == kUnlimitedDim);
             for (usize d = 0u; d < rank; ++d) {
                 if (space.max_dims()[d] != space.dims()[d]) fixed_max = false;
                 if (dcpl.chunk_dims[d] < space.max_dims()[d]) single_chunk = false;
+                if (d > 0u && (space.max_dims()[d] == kUnlimitedDim || space.max_dims()[d] != space.dims()[d] ||
+                               space.max_dims()[d] == 0u)) {
+                    dim0_extensible = false;
+                }
             }
             if (single_chunk) {
                 lm.chunk_index_type = ChunkIndexType::SingleChunk;
@@ -657,6 +676,13 @@ Result<Dataset> Group::create_dataset(StringRef path, const Datatype& type, cons
             } else if (fixed_max) {
                 lm.chunk_index_type = ChunkIndexType::FixedArray;
                 lm.fa_page_bits = 10u;
+            } else if (dim0_extensible) {
+                lm.chunk_index_type = ChunkIndexType::ExtensibleArray;
+                lm.ea_max_nelmts_bits = (m_state->sb.sizeof_size >= 8u) ? 48u : 32u;
+                lm.ea_idx_blk_elmts = 4u;
+                lm.ea_data_blk_min_elmts = 16u;
+                lm.ea_sup_blk_min_data_ptrs = 4u;
+                lm.ea_max_data_blk_page_bits = 10u;
             } else {
                 lm.chunk_index_type = ChunkIndexType::BTreeV2;
                 lm.bt2_node_size = 2048u;
@@ -746,6 +772,143 @@ Result<Dataset> Group::create_dataset(StringRef path, const Datatype& type, cons
     li.target_addr = dset_addr;
     KEEL_TRY(put_group_link(*m_state, pl.first, keel::move(li), false));
     return Dataset(m_state.clone(), dset_addr, dapl.clone(m_state->alloc));
+}
+
+namespace {
+
+[[nodiscard]] bool dtype_has_vlen_or_ref_impl(const Datatype& dt) noexcept {
+    if (dt.is_vlen_string() || dt.kind == TypeClass::VarLen || dt.kind == TypeClass::Reference) return true;
+    if (dt.kind == TypeClass::Array && dt.base_type) return dtype_has_vlen_or_ref_impl(*dt.base_type);
+    if (dt.kind == TypeClass::Compound) {
+        for (usize i = 0u; i < dt.members.size(); ++i) {
+            if (dt.members[i].type && dtype_has_vlen_or_ref_impl(*dt.members[i].type)) return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+Result<DatasetStreamWriter> Group::create_stream_dataset(StringRef path, const Datatype& type,
+                                                         const StreamDatasetSpec& spec, const LinkCreateProps& lcpl) {
+    if (!is_valid()) return Error{ErrorCode::InvalidArgument, 0};
+    if (!m_state->can_write()) return Error{ErrorCode::PermissionDenied, 0};
+    if (spec.frames_per_chunk == 0u) return Error{ErrorCode::InvalidArgument, 0};
+    if (dtype_has_vlen_or_ref_impl(type) || type.byte_size == 0u) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+    if (m_state->fapl.libver_high < LibVer::V110 ||
+        (m_state->sb.version < 2u && m_state->fapl.libver_low == LibVer::Earliest)) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+
+    const usize rank = 1u + spec.frame_dims.size();
+    ArenaTemp scratch = get_scratch(m_state->alloc);
+
+    SmallArray<u64, 4> init_dims(scratch.allocator());
+    SmallArray<u64, 4> max_dims(scratch.allocator());
+    SmallArray<u64, 4> chunk_dims(scratch.allocator());
+    init_dims.resize(rank);
+    max_dims.resize(rank);
+    chunk_dims.resize(rank);
+
+    init_dims[0] = 0u;
+    max_dims[0] = kUnlimitedDim;
+    chunk_dims[0] = spec.frames_per_chunk;
+
+    u64 chunk_numel = spec.frames_per_chunk;
+    for (usize d = 0u; d < spec.frame_dims.size(); ++d) {
+        const u64 fd = spec.frame_dims[d];
+        if (fd == 0u || fd == kUnlimitedDim) return Error{ErrorCode::InvalidArgument, 0};
+        init_dims[d + 1u] = fd;
+        max_dims[d + 1u] = fd;
+        chunk_dims[d + 1u] = fd;
+        if (!detail::mul_u64(chunk_numel, fd, chunk_numel)) return Error{ErrorCode::Overflow, 0};
+    }
+
+    const u32 disk_elem_sz = detail::on_disk_type_size(type, m_state->sb.sizeof_addr);
+    u64 uncomp_chunk_bytes = 0u;
+    if (!detail::mul_u64(chunk_numel, as<u64>(disk_elem_sz), uncomp_chunk_bytes) ||
+        uncomp_chunk_bytes > as<u64>(Limits<usize>::kMax)) {
+        return Error{ErrorCode::Overflow, 0};
+    }
+
+    const LinkAccessProps lapl{};
+    KEEL_TRY_ASSIGN(const auto pl, resolve_parent_and_leaf(*m_state, m_addr, path, lcpl, lapl));
+    KEEL_TRY_ASSIGN(const auto existing, m_state->find_link_at(pl.first, pl.second, scratch.allocator()));
+    if (existing.has_value()) return Error{ErrorCode::AlreadyExists, 0};
+
+    KEEL_TRY_ASSIGN(Dataspace space,
+                    Dataspace::simple(init_dims.as_ref(), max_dims.as_ref(), scratch.allocator()));
+
+    Array<u8> disk_fill(scratch.allocator());
+    if (spec.has_explicit_fill_value) {
+        disk_fill.resize(disk_elem_sz, 0u);
+        if (!spec.fill_value.empty()) {
+            const usize copy_n = min(spec.fill_value.size(), as<usize>(disk_elem_sz));
+            mem_copy(disk_fill.data(), spec.fill_value.data(), copy_n);
+        }
+    }
+
+    FilterPipeline fp = spec.filters.clone(scratch.allocator());
+    if (!fp.empty()) {
+        KEEL_TRY(detail::populate_local_filter_params(fp, type, chunk_dims.as_ref(), disk_fill.as_ref(),
+                                                      spec.has_explicit_fill_value));
+    }
+
+    detail::LayoutMessage lm(scratch.allocator());
+    lm.version = 4u;
+    lm.layout_class = LayoutClass::Chunked;
+    lm.chunk_dims = chunk_dims.clone(scratch.allocator());
+    lm.chunk_index_type = ChunkIndexType::ExtensibleArray;
+    lm.chunk_index_addr = kUndefAddr;
+
+    // Allocate `EAHD` immediately so `OHDR` `DataLayout` holds the permanent `EAHD` address from frame 0!
+    {
+        detail::ExtArrayIncrementalWriter ea_init(scratch.allocator());
+        KEEL_TRY(ea_init.open_or_create(*m_state, lm, uncomp_chunk_bytes, !fp.empty()));
+        KEEL_TRY(ea_init.flush(*m_state));
+    }
+
+    Array<detail::RawOhMessage> msgs(scratch.allocator());
+    {
+        KEEL_TRY_ASSIGN(Array<u8> ds_b,
+                        detail::encode_dataspace_message(space, m_state->sb, true, scratch.allocator()));
+        msgs.push_back(detail::RawOhMessage(detail::MsgType::kDataspace, 0u, keel::move(ds_b)));
+    }
+    {
+        KEEL_TRY_ASSIGN(Array<u8> dt_b,
+                        detail::encode_datatype(type, m_state->sb.sizeof_addr, true, scratch.allocator()));
+        msgs.push_back(detail::RawOhMessage(detail::MsgType::kDatatype, 0x01u, keel::move(dt_b)));
+    }
+    {
+        KEEL_TRY_ASSIGN(Array<u8> fv_b,
+                        detail::encode_fill_value_message(FillTime::IfSet, AllocTime::Incr,
+                                                          spec.has_explicit_fill_value, disk_fill.as_ref(), true,
+                                                          scratch.allocator()));
+        msgs.push_back(detail::RawOhMessage(detail::MsgType::kFillValue, 0x01u, keel::move(fv_b)));
+    }
+    if (!fp.empty()) {
+        KEEL_TRY_ASSIGN(Array<u8> fp_b, detail::encode_filter_pipeline_message(fp, true, scratch.allocator()));
+        msgs.push_back(detail::RawOhMessage(detail::MsgType::kFilterPipeline, 0x01u, keel::move(fp_b)));
+    }
+    {
+        KEEL_TRY_ASSIGN(Array<u8> lm_b,
+                        detail::encode_layout_message(lm, m_state->sb, disk_elem_sz, scratch.allocator()));
+        msgs.push_back(detail::RawOhMessage(detail::MsgType::kDataLayout, 0u, keel::move(lm_b)));
+    }
+
+    KEEL_TRY_ASSIGN(const Addr dset_addr, detail::create_object_header(*m_state, msgs.as_ref(), true, 160u));
+
+    LinkInfo li(scratch.allocator());
+    li.name = String::from(pl.second, scratch.allocator());
+    li.type = LinkType::Hard;
+    li.name_encoding = lcpl.char_encoding;
+    li.target_addr = dset_addr;
+    KEEL_TRY(put_group_link(*m_state, pl.first, keel::move(li), false));
+
+    Dataset ds(m_state.clone(), dset_addr, DatasetAccessProps(m_state->alloc));
+    return ds.open_stream_writer(spec.checkpoint_every_chunks, spec.prealloc_window_bytes);
 }
 
 Error Group::create_hard_link(StringRef new_link_path, const Group& target_base, StringRef target_path,

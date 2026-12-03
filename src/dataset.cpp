@@ -3,6 +3,7 @@
 #include "internal/binary_io.h"
 #include "internal/checksum.h"
 #include "internal/chunk_index.h"
+#include "internal/ext_array_writer.h"
 #include "internal/file_state.h"
 #include "internal/filter_pipeline.h"
 #include "internal/selection_iter.h"
@@ -527,6 +528,7 @@ Error Dataset::write_vlen_sequences(const Dataspace& file_space, ArrayRef<ByteRe
 Error Dataset::set_extent(ArrayRef<u64> new_dims) {
     if (!is_valid()) return Error{ErrorCode::InvalidArgument, 0};
     if (!m_state->can_write()) return Error{ErrorCode::PermissionDenied, 0};
+    if (m_state->has_active_stream(m_addr)) return Error{ErrorCode::InvalidArgument, 0};
 
     ArenaTemp scratch = get_scratch(m_state->alloc);
     KEEL_TRY_ASSIGN(detail::ParsedObjectHeader oh,
@@ -558,9 +560,8 @@ Error Dataset::set_extent(ArrayRef<u64> new_dims) {
     KEEL_TRY_ASSIGN(Array<u8> ds_bytes,
                     detail::encode_dataspace_message(new_ds, m_state->sb, use_v2, scratch.allocator()));
 
-    const bool need_reindex = shrank || (oh.layout.chunk_index_addr != kUndefAddr &&
-                                         (oh.layout.chunk_index_type == ChunkIndexType::FixedArray ||
-                                          oh.layout.chunk_index_type == ChunkIndexType::ExtensibleArray));
+    const bool need_reindex =
+        shrank || (oh.layout.chunk_index_addr != kUndefAddr && oh.layout.chunk_index_type == ChunkIndexType::FixedArray);
 
     if (!need_reindex || oh.layout.chunk_index_addr == kUndefAddr) {
         const detail::RawOhMessage msg(detail::MsgType::kDataspace, 0u, keel::move(ds_bytes));
@@ -655,13 +656,20 @@ Error Dataset::set_extent(ArrayRef<u64> new_dims) {
 
     const bool is_filt = oh.has_filters && !oh.filters.empty();
     if (oh.layout.version == 4u) {
-        oh.layout.chunk_index_type = ChunkIndexType::BTreeV2;
-        oh.layout.bt2_node_size = 2048u;
-        oh.layout.bt2_split_percent = 100u;
-        oh.layout.bt2_merge_percent = 40u;
-        KEEL_TRY_ASSIGN(oh.layout.chunk_index_addr,
-                        detail::write_btree_v2_chunk_index(*m_state, cdims, as<u64>(uncomp_chunk_bytes), is_filt,
-                                                           kept_chunks.as_ref()));
+        if (oh.layout.chunk_index_type == ChunkIndexType::ExtensibleArray) {
+            KEEL_TRY_ASSIGN(oh.layout.chunk_index_addr,
+                            detail::write_extensible_array_chunk_index(*m_state, max_dims, cdims,
+                                                                       as<u64>(uncomp_chunk_bytes), is_filt,
+                                                                       kept_chunks.as_ref()));
+        } else {
+            oh.layout.chunk_index_type = ChunkIndexType::BTreeV2;
+            oh.layout.bt2_node_size = 2048u;
+            oh.layout.bt2_split_percent = 100u;
+            oh.layout.bt2_merge_percent = 40u;
+            KEEL_TRY_ASSIGN(oh.layout.chunk_index_addr,
+                            detail::write_btree_v2_chunk_index(*m_state, cdims, as<u64>(uncomp_chunk_bytes), is_filt,
+                                                               kept_chunks.as_ref()));
+        }
     } else {
         oh.layout.version = 3u;
         oh.layout.chunk_index_type = ChunkIndexType::BTreeV1;
@@ -680,6 +688,51 @@ Error Dataset::set_extent(ArrayRef<u64> new_dims) {
         *m_state, m_addr,
         [](u16 mt, ByteRef) noexcept { return mt == detail::MsgType::kDataspace || mt == detail::MsgType::kDataLayout; },
         updates.as_ref());
+}
+
+Error Dataset::append_raw(ByteRef frames_bytes, u64 frame_count) {
+    if (!is_valid()) return Error{ErrorCode::InvalidArgument, 0};
+    KEEL_TRY_ASSIGN(Datatype dt, datatype(m_state->alloc));
+    return append(dt, frames_bytes, frame_count);
+}
+
+Error Dataset::append(const Datatype& mem_type, ByteRef frames_bytes, u64 frame_count) {
+    if (!is_valid()) return Error{ErrorCode::InvalidArgument, 0};
+    if (!m_state->can_write()) return Error{ErrorCode::PermissionDenied, 0};
+    if (m_state->has_active_stream(m_addr)) return Error{ErrorCode::InvalidArgument, 0};
+    if (frame_count == 0u) return frames_bytes.empty() ? Error::ok() : Error{ErrorCode::InvalidArgument, 0};
+
+    ArenaTemp scratch = get_scratch(m_state->alloc);
+    KEEL_TRY_ASSIGN(Dataspace old_sp, dataspace(scratch.allocator()));
+    if (old_sp.space_class() != SpaceClass::Simple || old_sp.rank() == 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    const usize rank = old_sp.rank();
+    const auto old_dims = old_sp.dims();
+    SmallArray<u64, 4> new_dims(scratch.allocator());
+    SmallArray<u64, 4> start(scratch.allocator());
+    SmallArray<u64, 4> count(scratch.allocator());
+    new_dims.resize(rank);
+    start.resize(rank, 0u);
+    count.resize(rank);
+
+    if (!detail::add_u64(old_dims[0], frame_count, new_dims[0])) {
+        return Error{ErrorCode::Overflow, 0};
+    }
+    start[0] = old_dims[0];
+    count[0] = frame_count;
+    for (usize d = 1u; d < rank; ++d) {
+        if (old_dims[d] == 0u) return Error{ErrorCode::InvalidArgument, 0};
+        new_dims[d] = old_dims[d];
+        count[d] = old_dims[d];
+    }
+
+    KEEL_TRY(set_extent(new_dims.as_ref()));
+    KEEL_TRY_ASSIGN(Dataspace file_sp, dataspace(scratch.allocator()));
+    KEEL_TRY(file_sp.select_hyperslab(SelectOp::Set, start.as_ref(), {}, count.as_ref(), {}));
+    KEEL_TRY_ASSIGN(Dataspace mem_sp, Dataspace::simple(count.as_ref(), {}, scratch.allocator()));
+    return write(mem_type, mem_sp, file_sp, frames_bytes);
 }
 
 // ============================================================================

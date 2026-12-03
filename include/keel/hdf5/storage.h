@@ -21,6 +21,9 @@ public:
     // Resizes the store to `new_size` bytes (zero-filling on growth when backed by memory).
     [[nodiscard]] virtual Error truncate(u64 new_size) noexcept = 0;
 
+    // Optional hint to reserve `total_bytes` of backing capacity ahead of sequential writes without changing `size()`.
+    [[nodiscard]] virtual Error preallocate(u64 /*total_bytes*/) noexcept { return Error::ok(); }
+
     // Flushes any buffered writes to the underlying storage medium.
     [[nodiscard]] virtual Error flush() noexcept = 0;
 };
@@ -77,6 +80,7 @@ public:
     [[nodiscard]] bool is_writable() const noexcept override { return true; }
     [[nodiscard]] Error write_at(u64 offset, ByteRef data) noexcept override;
     [[nodiscard]] Error truncate(u64 new_size) noexcept override;
+    [[nodiscard]] Error preallocate(u64 total_bytes) noexcept override;
     [[nodiscard]] Error flush() noexcept override { return Error::ok(); }
 
     [[nodiscard]] ByteRef bytes() const noexcept KEEL_LIFETIMEBOUND { return m_buf.as_ref(); }
@@ -106,6 +110,7 @@ public:
     [[nodiscard]] bool is_writable() const noexcept override { return m_writable; }
     [[nodiscard]] Error write_at(u64 offset, ByteRef data) noexcept override;
     [[nodiscard]] Error truncate(u64 new_size) noexcept override;
+    [[nodiscard]] Error preallocate(u64 total_bytes) noexcept override;
     [[nodiscard]] Error flush() noexcept override;
     [[nodiscard]] Error close() noexcept;
 

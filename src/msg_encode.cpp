@@ -142,6 +142,12 @@ Result<Array<u8>> encode_layout_message(const LayoutMessage& lm, const Superbloc
                 }
             } else if (lm.chunk_index_type == ChunkIndexType::FixedArray) {
                 bb.write_u8((lm.fa_page_bits == 0u) ? 10u : lm.fa_page_bits);
+            } else if (lm.chunk_index_type == ChunkIndexType::ExtensibleArray) {
+                bb.write_u8((lm.ea_max_nelmts_bits == 0u) ? 32u : lm.ea_max_nelmts_bits);
+                bb.write_u8((lm.ea_idx_blk_elmts == 0u) ? 4u : lm.ea_idx_blk_elmts);
+                bb.write_u8((lm.ea_data_blk_min_elmts == 0u) ? 16u : lm.ea_data_blk_min_elmts);
+                bb.write_u8((lm.ea_sup_blk_min_data_ptrs == 0u) ? 4u : lm.ea_sup_blk_min_data_ptrs);
+                bb.write_u8((lm.ea_max_data_blk_page_bits == 0u) ? 10u : lm.ea_max_data_blk_page_bits);
             } else if (lm.chunk_index_type == ChunkIndexType::BTreeV2) {
                 bb.write_le32((lm.bt2_node_size == 0u) ? 2048u : lm.bt2_node_size);
                 bb.write_u8((lm.bt2_split_percent == 0u) ? 100u : lm.bt2_split_percent);

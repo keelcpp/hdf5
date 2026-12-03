@@ -470,8 +470,9 @@ Result<Array<ChunkRecord>> query_extensible_array_chunks(const ByteReader& reade
     KEEL_TRY_ASSIGN(hdr.min_dblk_elmts, hcur.read_u8());
     KEEL_TRY_ASSIGN(hdr.sup_blk_min_ptrs, hcur.read_u8());
     KEEL_TRY_ASSIGN(hdr.max_dblk_page_bits, hcur.read_u8());
-    KEEL_TRY(hcur.skip(5u * as<usize>(sb.sizeof_size)));
+    KEEL_TRY(hcur.skip(4u * as<usize>(sb.sizeof_size))); // nsuper_blks, super_blk_size, ndata_blks, data_blk_size
     KEEL_TRY_ASSIGN(hdr.max_idx_set, hcur.read_len(sb.sizeof_size));
+    KEEL_TRY(hcur.skip(as<usize>(sb.sizeof_size))); // nelmts (realized capacity)
     KEEL_TRY_ASSIGN(hdr.iblock_addr, hcur.read_addr(sb.sizeof_addr));
     if (hdr.iblock_addr == kUndefAddr || hdr.max_idx_set == 0u) return out;
 

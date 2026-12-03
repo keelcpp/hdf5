@@ -236,4 +236,32 @@ LinkInfo LinkInfo::clone(Allocator* alloc) const {
     return out;
 }
 
+StreamDatasetSpec StreamDatasetSpec::clone(Allocator* alloc) const {
+    Allocator* a = detail::resolve_alloc(alloc);
+    StreamDatasetSpec out(a);
+    out.frame_dims = frame_dims.clone(a);
+    out.frames_per_chunk = frames_per_chunk;
+    out.filters = filters.clone(a);
+    out.fill_value = fill_value.clone(a);
+    out.has_explicit_fill_value = has_explicit_fill_value;
+    out.prealloc_window_bytes = prealloc_window_bytes;
+    out.checkpoint_every_chunks = checkpoint_every_chunks;
+    return out;
+}
+
+void StreamDatasetSpec::set_frame_dims(ArrayRef<u64> dims) {
+    frame_dims.resize(dims.size());
+    for (usize i = 0u; i < dims.size(); ++i) {
+        frame_dims[i] = dims[i];
+    }
+}
+
+void StreamDatasetSpec::set_fill_value_bytes(ByteRef raw_val) {
+    has_explicit_fill_value = true;
+    fill_value.resize(raw_val.size());
+    if (!raw_val.empty()) {
+        mem_copy(fill_value.data(), raw_val.data(), raw_val.size());
+    }
+}
+
 } // namespace keel::hdf5

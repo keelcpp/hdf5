@@ -431,6 +431,7 @@ Result<File> File::open_store(UniquePtr<ReadWriteStore> store, OpenMode mode, co
     Arc<detail::FileState> st = make_arc_in<detail::FileState>(a, a);
     st->mode = mode;
     st->fapl = fapl;
+    st->active_prealloc_window = fapl.prealloc_window_bytes;
     st->sb = sb;
     st->store = store.get();
     st->owned_store = keel::move(store);
@@ -511,6 +512,7 @@ Result<File> File::create_in_store(UniquePtr<ReadWriteStore> store, const FileCr
     Arc<detail::FileState> st = make_arc_in<detail::FileState>(a, a);
     st->mode = OpenMode::ReadWrite;
     st->fapl = fapl;
+    st->active_prealloc_window = fapl.prealloc_window_bytes;
     st->store = store.get();
     st->owned_store = keel::move(store);
 
@@ -635,6 +637,12 @@ Result<Dataset> File::create_dataset(StringRef path, const Datatype& type, const
     return root().create_dataset(path, type, space, lcpl, dcpl, dapl);
 }
 
+Result<DatasetStreamWriter> File::create_stream_dataset(StringRef path, const Datatype& type,
+                                                        const StreamDatasetSpec& spec, const LinkCreateProps& lcpl) {
+    if (!m_state) return Error{ErrorCode::InvalidArgument, 0};
+    return root().create_stream_dataset(path, type, spec, lcpl);
+}
+
 Result<CommittedDatatype> File::open_datatype(StringRef path, const LinkAccessProps& lapl) const {
     if (!m_state) return Error{ErrorCode::InvalidArgument, 0};
     return root().open_datatype(path, lapl);
@@ -669,6 +677,7 @@ Error File::set_object_comment(Addr obj_addr, StringRef comment) {
 Error File::flush() {
     if (!m_state) return Error::ok();
     if (!is_writable()) return Error::ok();
+    KEEL_TRY(m_state->checkpoint_active_streams());
     KEEL_TRY(m_state->flush_superblock());
     return m_state->store->flush();
 }
@@ -677,6 +686,10 @@ Error File::close() {
     Error err = Error::ok();
     if (m_state && is_writable()) {
         err = flush();
+        if (err.is_ok() && m_state->active_streams.empty() && m_state->preallocated_until > m_state->sb.eoa) {
+            (void)m_state->store->truncate(m_state->sb.eoa);
+            m_state->preallocated_until = m_state->sb.eoa;
+        }
     }
     m_state.reset();
     return err;

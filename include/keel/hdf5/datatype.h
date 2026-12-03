@@ -83,6 +83,12 @@ struct EnumMember {
     [[nodiscard]] EnumMember clone(Allocator* alloc = nullptr) const;
 };
 
+template <typename T>
+concept Hdf5Scalar =
+    IsSame<RemoveCv<T>, i8> || IsSame<RemoveCv<T>, u8> || IsSame<RemoveCv<T>, i16> || IsSame<RemoveCv<T>, u16> ||
+    IsSame<RemoveCv<T>, i32> || IsSame<RemoveCv<T>, u32> || IsSame<RemoveCv<T>, i64> || IsSame<RemoveCv<T>, u64> ||
+    IsSame<RemoveCv<T>, f32> || IsSame<RemoveCv<T>, f64>;
+
 // Complete recursive HDF5 Datatype descriptor (move-only, allocator-aware).
 struct Datatype {
     TypeClass kind = TypeClass::FloatingPoint;
@@ -132,6 +138,34 @@ struct Datatype {
     [[nodiscard]] static Datatype float16(Endian e = native_endian(), Allocator* alloc = nullptr) noexcept;
     [[nodiscard]] static Datatype float32(Endian e = native_endian(), Allocator* alloc = nullptr) noexcept;
     [[nodiscard]] static Datatype float64(Endian e = native_endian(), Allocator* alloc = nullptr) noexcept;
+
+    template <Hdf5Scalar T>
+    [[nodiscard]] static Datatype of(Endian e = native_endian(), Allocator* alloc = nullptr) noexcept {
+        using U = RemoveCv<T>;
+        if constexpr (IsSame<U, i8>) {
+            (void)e;
+            return int8(alloc);
+        } else if constexpr (IsSame<U, u8>) {
+            (void)e;
+            return uint8(alloc);
+        } else if constexpr (IsSame<U, i16>) {
+            return int16(e, alloc);
+        } else if constexpr (IsSame<U, u16>) {
+            return uint16(e, alloc);
+        } else if constexpr (IsSame<U, i32>) {
+            return int32(e, alloc);
+        } else if constexpr (IsSame<U, u32>) {
+            return uint32(e, alloc);
+        } else if constexpr (IsSame<U, i64>) {
+            return int64(e, alloc);
+        } else if constexpr (IsSame<U, u64>) {
+            return uint64(e, alloc);
+        } else if constexpr (IsSame<U, f32>) {
+            return float32(e, alloc);
+        } else {
+            return float64(e, alloc);
+        }
+    }
 
     // String, Reference, Opaque, Bitfield, Compound, Enum, VarLen, Array factories
     [[nodiscard]] static Datatype fixed_string(u32 byte_len, CharEncoding enc = CharEncoding::Utf8,

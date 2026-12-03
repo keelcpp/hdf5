@@ -3,6 +3,7 @@
 #include "internal/binary_io.h"
 #include "internal/checksum.h"
 #include "internal/chunk_index.h"
+#include "internal/ext_array_writer.h"
 #include "internal/filter_pipeline.h"
 #include "internal/selection_iter.h"
 #include "internal/type_codec.h"
@@ -28,7 +29,19 @@ Result<Addr> FileState::alloc_space(u64 byte_size, bool align_block) {
     u64 new_logical_eoa = 0u;
     if (!add_u64(start, byte_size, new_logical_eoa)) return Error{ErrorCode::Overflow, 0};
     KEEL_TRY_ASSIGN(const u64 file_end, sb.to_file_offset(new_logical_eoa));
-    KEEL_TRY(store->truncate(file_end));
+
+    if (active_prealloc_window > 0u && file_end > preallocated_until) {
+        const u64 base_pre = (preallocated_until > sb.eoa) ? preallocated_until : sb.eoa;
+        const u64 deficit = (file_end > base_pre) ? (file_end - base_pre) : active_prealloc_window;
+        const u64 steps = (deficit + active_prealloc_window - 1u) / active_prealloc_window;
+        u64 add_bytes = 0u;
+        u64 next_pre = 0u;
+        if (mul_u64(steps, active_prealloc_window, add_bytes) && add_u64(base_pre, add_bytes, next_pre)) {
+            if (store->preallocate(next_pre).is_ok()) {
+                preallocated_until = next_pre;
+            }
+        }
+    }
 
     sb.eoa = file_end;
     superblock_dirty = true;
@@ -38,7 +51,11 @@ Result<Addr> FileState::alloc_space(u64 byte_size, bool align_block) {
 Error FileState::flush_superblock() {
     if (!can_write()) return Error{ErrorCode::PermissionDenied, 0};
     if (!superblock_dirty) return Error::ok();
-    KEEL_TRY_ASSIGN(Array<u8> sb_bytes, encode_superblock(sb, alloc));
+    if (store->size() < sb.eoa) {
+        KEEL_TRY(store->truncate(sb.eoa));
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(Array<u8> sb_bytes, encode_superblock(sb, scratch.allocator()));
     KEEL_TRY(store->write_at(sb.signature_offset, sb_bytes.as_ref()));
     superblock_dirty = false;
     return Error::ok();
@@ -266,6 +283,7 @@ Error modify_object_header(FileState& st, Addr ohdr_addr,
                            FunctionRef<bool(u16 msg_type, ByteRef payload)> should_remove,
                            ArrayRef<RawOhMessage> messages_to_add) {
     if (!st.can_write()) return Error{ErrorCode::PermissionDenied, 0};
+    ++st.ohdr_mutation_epoch;
     ArenaTemp scratch = get_scratch(st.alloc);
     KEEL_TRY_ASSIGN(const u64 foff0, st.sb.to_file_offset(ohdr_addr));
 
@@ -672,6 +690,7 @@ void gather_from_mem_runs(ArrayRef<LinearRun> mem_runs, u64 ord_start, u64 count
 Error write_dataset_selection(FileState& st, Addr dset_addr, const Datatype& mem_type, const Dataspace& mem_space,
                               const Dataspace& file_space, ByteRef in_buf) {
     if (!st.can_write()) return Error{ErrorCode::PermissionDenied, 0};
+    if (st.has_active_stream(dset_addr)) return Error{ErrorCode::InvalidArgument, 0};
     ArenaTemp scratch = get_scratch(st.alloc);
     KEEL_TRY_ASSIGN(ParsedObjectHeader oh,
                     read_object_header(st.reader(), st.sb, dset_addr, st.fapl.max_nesting_depth, scratch.allocator()));
@@ -754,19 +773,34 @@ Error write_dataset_selection(FileState& st, Addr dset_addr, const Datatype& mem
                 (file_runs.size() == 1u && file_runs[0].linear_index == 0u && file_runs[0].count == *ext_n);
             if (!full_overwrite && *ext_n > 0u) {
                 KEEL_TRY_ASSIGN(const u64 base_foff, st.sb.to_file_offset(oh.layout.data_addr));
-                const usize batch_elems = min(as<usize>(*ext_n), usize{4096u});
-                Array<u8> fill_blk(scratch.allocator());
-                fill_blk.resize(batch_elems * disk_elem_sz);
-                for (usize i = 0u; i < batch_elems; ++i) {
-                    mem_copy(fill_blk.data() + i * disk_elem_sz, disk_fill.data(), disk_elem_sz);
+                bool fill_zero = !oh.has_fill_value;
+                if (oh.has_fill_value) {
+                    fill_zero = true;
+                    for (usize b = 0u; b < disk_fill.size(); ++b) {
+                        if (disk_fill[b] != 0u) {
+                            fill_zero = false;
+                            break;
+                        }
+                    }
                 }
-                u64 rem_elems = *ext_n;
-                u64 cur_foff = base_foff;
-                while (rem_elems > 0u) {
-                    const usize take = as<usize>(min(rem_elems, as<u64>(batch_elems)));
-                    KEEL_TRY(st.store->write_at(cur_foff, ByteRef(fill_blk.data(), take * disk_elem_sz)));
-                    cur_foff += as<u64>(take * disk_elem_sz);
-                    rem_elems -= take;
+                if (fill_zero) {
+                    KEEL_TRY(st.store->truncate(base_foff + tot_disk64));
+                } else {
+                    const usize target_batch = max(usize{1u}, usize{262144u} / max(disk_elem_sz, usize{1u}));
+                    const usize batch_elems = min(as<usize>(*ext_n), target_batch);
+                    Array<u8> fill_blk(scratch.allocator());
+                    fill_blk.resize(batch_elems * disk_elem_sz);
+                    for (usize i = 0u; i < batch_elems; ++i) {
+                        mem_copy(fill_blk.data() + i * disk_elem_sz, disk_fill.data(), disk_elem_sz);
+                    }
+                    u64 rem_elems = *ext_n;
+                    u64 cur_foff = base_foff;
+                    while (rem_elems > 0u) {
+                        const usize take = as<usize>(min(rem_elems, as<u64>(batch_elems)));
+                        KEEL_TRY(st.store->write_at(cur_foff, ByteRef(fill_blk.data(), take * disk_elem_sz)));
+                        cur_foff += as<u64>(take * disk_elem_sz);
+                        rem_elems -= take;
+                    }
                 }
             }
 
@@ -819,6 +853,222 @@ Error write_dataset_selection(FileState& st, Addr dset_addr, const Datatype& mem
         }
         usize uncomp_chunk_bytes = 0u;
         if (!mul_usize(as<usize>(chunk_numel), disk_elem_sz, uncomp_chunk_bytes)) return Error{ErrorCode::Overflow, 0};
+
+        const bool is_filt = oh.has_filters && !oh.filters.empty();
+        FilterEncodeScratch filter_ws(scratch.allocator());
+        filter_ws.preallocate_for_chunk(uncomp_chunk_bytes, oh.filters);
+
+        const bool use_ea_incr =
+            (oh.layout.version == 4u && oh.layout.chunk_index_type == ChunkIndexType::ExtensibleArray);
+
+        // O(1) incremental path for Layout v4 ExtensibleArray (zero full-index scan, zero B-tree rebuild!)
+        if (use_ea_incr) {
+            const Addr prev_ea_addr = oh.layout.chunk_index_addr;
+            ExtArrayIncrementalWriter ea_writer(scratch.allocator());
+            KEEL_TRY(ea_writer.open_or_create(st, oh.layout, as<u64>(uncomp_chunk_bytes), is_filt));
+
+            bool full_inner_chunks = true;
+            SmallArray<u64, 4> inner_grid(scratch.allocator());
+            inner_grid.resize(rank, 1u);
+            for (usize d = 1u; d < rank; ++d) {
+                if (cdims[d] != fdims[d]) full_inner_chunks = false;
+                inner_grid[d] = (fdims[d] == 0u) ? 1u : ((fdims[d] - 1u) / cdims[d] + 1u);
+            }
+
+            // Whole-chunk contiguous axis-0 fast path (zero row splitting, zero extra copies!)
+            if (full_inner_chunks && mem_runs.size() == 1u && file_runs.size() == 1u && chunk_numel > 0u &&
+                (file_runs[0].linear_index % chunk_numel == 0u) && (file_runs[0].count % chunk_numel == 0u)) {
+                const u64 start_c0 = file_runs[0].linear_index / chunk_numel;
+                const u64 nchunks = file_runs[0].count / chunk_numel;
+                const bool direct_mem = (mem_type.equals(oh.datatype) && oh.datatype.kind != TypeClass::Reference);
+
+                Array<u8> conv_chunk(scratch.allocator());
+                if (!direct_mem) conv_chunk.resize(uncomp_chunk_bytes);
+
+                for (u64 k = 0u; k < nchunks; ++k) {
+                    const u64 c_lin = start_c0 + k;
+                    const usize src_elem_off = as<usize>(mem_runs[0].linear_index + k * chunk_numel);
+                    ByteRef uncomp_ref{};
+                    if (direct_mem) {
+                        uncomp_ref = ByteRef(in_buf.data() + src_elem_off * disk_elem_sz, uncomp_chunk_bytes);
+                    } else {
+                        const ByteRef src_bytes(in_buf.data() + src_elem_off * mem_elem_sz,
+                                                as<usize>(chunk_numel) * mem_elem_sz);
+                        KEEL_TRY(convert_mem_to_disk(mem_type, src_bytes, oh.datatype, st.sb.sizeof_addr,
+                                                     conv_chunk.as_mut_ref(), as<usize>(chunk_numel)));
+                        uncomp_ref = conv_chunk.as_ref();
+                    }
+
+                    u32 fmask = 0u;
+                    ByteRef enc_ref = uncomp_ref;
+                    if (is_filt) {
+                        KEEL_TRY_ASSIGN(enc_ref, apply_filters_encode_reusable(oh.filters, uncomp_ref, fmask, st.fapl,
+                                                                               filter_ws));
+                    }
+
+                    Addr old_addr = kUndefAddr;
+                    u64 old_nb = 0u;
+                    u32 old_fm = 0u;
+                    KEEL_TRY_ASSIGN(const bool existed, ea_writer.get_chunk(st, c_lin, old_addr, old_nb, old_fm));
+                    if (existed && as<u64>(enc_ref.size()) <= old_nb) {
+                        KEEL_TRY_ASSIGN(const u64 foff, st.sb.to_file_offset(old_addr));
+                        KEEL_TRY(st.store->write_at(foff, enc_ref));
+                        KEEL_TRY(ea_writer.set_chunk(st, c_lin, old_addr, as<u64>(enc_ref.size()), fmask));
+                    } else {
+                        KEEL_TRY_ASSIGN(const Addr new_addr, st.alloc_space(as<u64>(enc_ref.size())));
+                        KEEL_TRY_ASSIGN(const u64 foff, st.sb.to_file_offset(new_addr));
+                        KEEL_TRY(st.store->write_at(foff, enc_ref));
+                        KEEL_TRY(ea_writer.set_chunk(st, c_lin, new_addr, as<u64>(enc_ref.size()), fmask));
+                    }
+                }
+
+                KEEL_TRY(ea_writer.flush(st));
+                if (prev_ea_addr != oh.layout.chunk_index_addr) {
+                    KEEL_TRY_ASSIGN(Array<u8> new_lmsg,
+                                    encode_layout_message(oh.layout, st.sb, disk_elem_sz32, scratch.allocator()));
+                    const RawOhMessage msg(MsgType::kDataLayout, 0u, keel::move(new_lmsg));
+                    return modify_object_header(
+                        st, dset_addr, [](u16 mt, ByteRef) noexcept { return mt == MsgType::kDataLayout; },
+                        ArrayRef<RawOhMessage>(&msg, 1u));
+                }
+                return Error::ok();
+            }
+
+            // Arbitrary partial hyperslab/point selection on ExtensibleArray (still O(touched chunks)!)
+            auto make_ea_key = [&](ArrayRef<u64> elem_off) -> String {
+                String k(scratch.allocator());
+                k.resize(rank * 8u);
+                for (usize d = 0u; d < rank; ++d) {
+                    write_le64(reinterpret_cast<u8*>(k.data()) + d * 8u, elem_off[d] / cdims[d]);
+                }
+                return k;
+            };
+            struct EaSpan {
+                u64 in_chunk_linear = 0u;
+                u64 mem_ord = 0u;
+                usize count = 0u;
+            };
+            struct EaTouched {
+                SmallArray<u64, 4> elem_offset;
+                Array<EaSpan> spans;
+                u64 total_written_elems = 0u;
+                explicit EaTouched(Allocator* a) noexcept : elem_offset(a), spans(a) {}
+            };
+            Array<EaTouched> touched_ea(scratch.allocator());
+            HashMap<String, usize> touched_ea_map(scratch.allocator());
+            SmallArray<u64, 4> tc_coords(scratch.allocator());
+            SmallArray<u64, 4> tc_off(scratch.allocator());
+            tc_coords.resize(rank);
+            tc_off.resize(rank);
+
+            u64 ord_cur = 0u;
+            for (usize r = 0u; r < file_runs.size(); ++r) {
+                u64 rem = file_runs[r].count;
+                u64 cur_lin = file_runs[r].linear_index;
+                while (rem > 0u) {
+                    u64 t = cur_lin;
+                    for (usize d = 0u; d < rank; ++d) {
+                        tc_coords[d] = t / file_strides[d];
+                        t %= file_strides[d];
+                        tc_off[d] = (tc_coords[d] / cdims[d]) * cdims[d];
+                    }
+                    const u64 in_last = tc_coords[rank - 1u] - tc_off[rank - 1u];
+                    const u64 avail_c = cdims[rank - 1u] - in_last;
+                    const u64 avail_f = fdims[rank - 1u] - tc_coords[rank - 1u];
+                    const u64 step = min(rem, min(avail_c, avail_f));
+
+                    u64 in_chunk_lin = 0u;
+                    for (usize d = 0u; d < rank; ++d) {
+                        in_chunk_lin += (tc_coords[d] - tc_off[d]) * chunk_strides[d];
+                    }
+                    String ckey = make_ea_key(tc_off.as_ref());
+                    usize idx = 0u;
+                    if (const usize* found = touched_ea_map.get(ckey)) {
+                        idx = *found;
+                    } else {
+                        idx = touched_ea.size();
+                        EaTouched tc(scratch.allocator());
+                        tc.elem_offset = tc_off.clone(scratch.allocator());
+                        touched_ea.push_back(keel::move(tc));
+                        touched_ea_map.put(keel::move(ckey), idx);
+                    }
+                    touched_ea[idx].spans.push_back(EaSpan{in_chunk_lin, ord_cur, as<usize>(step)});
+                    touched_ea[idx].total_written_elems += step;
+                    cur_lin += step;
+                    ord_cur += step;
+                    rem -= step;
+                }
+            }
+
+            Array<u8> cbuf(scratch.allocator());
+            Array<u8> mspan(scratch.allocator());
+            for (usize ti = 0u; ti < touched_ea.size(); ++ti) {
+                const EaTouched& tc = touched_ea[ti];
+                u64 c_lin = tc.elem_offset[0] / cdims[0];
+                for (usize d = 1u; d < rank; ++d) {
+                    c_lin = c_lin * inner_grid[d] + (tc.elem_offset[d] / cdims[d]);
+                }
+
+                Addr old_addr = kUndefAddr;
+                u64 old_nb = 0u;
+                u32 old_fm = 0u;
+                KEEL_TRY_ASSIGN(const bool existed, ea_writer.get_chunk(st, c_lin, old_addr, old_nb, old_fm));
+
+                const bool covers_all = (tc.total_written_elems == chunk_numel);
+                cbuf.resize(uncomp_chunk_bytes);
+                if (!covers_all) {
+                    if (existed && old_nb > 0u) {
+                        KEEL_TRY_ASSIGN(const u64 old_foff, st.sb.to_file_offset(old_addr));
+                        Array<u8> old_raw(scratch.allocator());
+                        old_raw.resize(as<usize>(old_nb));
+                        KEEL_TRY(st.reader().read_exact(old_foff, old_raw.as_mut_ref()));
+                        KEEL_TRY_ASSIGN(cbuf, apply_filters_decode(oh.filters, old_fm, old_raw.as_ref(),
+                                                                   uncomp_chunk_bytes, st.fapl, scratch.allocator()));
+                    } else {
+                        for (usize e = 0u; e < as<usize>(chunk_numel); ++e) {
+                            mem_copy(cbuf.data() + e * disk_elem_sz, disk_fill.data(), disk_elem_sz);
+                        }
+                    }
+                }
+                for (usize s = 0u; s < tc.spans.size(); ++s) {
+                    const EaSpan& sp = tc.spans[s];
+                    mspan.resize(sp.count * mem_elem_sz);
+                    gather_from_mem_runs(mem_runs.as_ref(), sp.mem_ord, as<u64>(sp.count), mem_elem_sz, in_buf,
+                                         mspan.as_mut_ref());
+                    const usize dst_off = as<usize>(sp.in_chunk_linear) * disk_elem_sz;
+                    KEEL_TRY(convert_mem_to_disk(mem_type, mspan.as_ref(), oh.datatype, st.sb.sizeof_addr,
+                                                 MutByteRef(cbuf.data() + dst_off, sp.count * disk_elem_sz), sp.count));
+                }
+
+                u32 fmask = 0u;
+                ByteRef enc_ref = cbuf.as_ref();
+                if (is_filt) {
+                    KEEL_TRY_ASSIGN(enc_ref,
+                                    apply_filters_encode_reusable(oh.filters, cbuf.as_ref(), fmask, st.fapl, filter_ws));
+                }
+                if (existed && as<u64>(enc_ref.size()) <= old_nb) {
+                    KEEL_TRY_ASSIGN(const u64 foff, st.sb.to_file_offset(old_addr));
+                    KEEL_TRY(st.store->write_at(foff, enc_ref));
+                    KEEL_TRY(ea_writer.set_chunk(st, c_lin, old_addr, as<u64>(enc_ref.size()), fmask));
+                } else {
+                    KEEL_TRY_ASSIGN(const Addr new_addr, st.alloc_space(as<u64>(enc_ref.size())));
+                    KEEL_TRY_ASSIGN(const u64 foff, st.sb.to_file_offset(new_addr));
+                    KEEL_TRY(st.store->write_at(foff, enc_ref));
+                    KEEL_TRY(ea_writer.set_chunk(st, c_lin, new_addr, as<u64>(enc_ref.size()), fmask));
+                }
+            }
+
+            KEEL_TRY(ea_writer.flush(st));
+            if (prev_ea_addr != oh.layout.chunk_index_addr) {
+                KEEL_TRY_ASSIGN(Array<u8> new_lmsg,
+                                encode_layout_message(oh.layout, st.sb, disk_elem_sz32, scratch.allocator()));
+                const RawOhMessage msg(MsgType::kDataLayout, 0u, keel::move(new_lmsg));
+                return modify_object_header(
+                    st, dset_addr, [](u16 mt, ByteRef) noexcept { return mt == MsgType::kDataLayout; },
+                    ArrayRef<RawOhMessage>(&msg, 1u));
+            }
+            return Error::ok();
+        }
 
         const SmallArray<u64, 4> empty_box;
         KEEL_TRY_ASSIGN(Array<ChunkRecord> all_chunks,
@@ -940,27 +1190,23 @@ Error write_dataset_selection(FileState& st, Addr dset_addr, const Datatype& mem
             }
 
             u32 fmask = 0u;
-            Array<u8> encoded_chunk(scratch.allocator());
-            if (oh.has_filters && !oh.filters.empty()) {
-                KEEL_TRY_ASSIGN(encoded_chunk,
-                                apply_filters_encode(oh.filters, chunk_buf.as_ref(), fmask, st.fapl,
-                                                     scratch.allocator()));
-            } else {
-                encoded_chunk.resize(chunk_buf.size());
-                mem_copy(encoded_chunk.data(), chunk_buf.data(), chunk_buf.size());
+            ByteRef encoded_chunk = chunk_buf.as_ref();
+            if (is_filt) {
+                KEEL_TRY_ASSIGN(encoded_chunk, apply_filters_encode_reusable(oh.filters, chunk_buf.as_ref(), fmask,
+                                                                             st.fapl, filter_ws));
             }
 
             if (ex_ptr) {
                 ChunkRecord& cr = all_chunks[*ex_ptr];
                 if (as<u64>(encoded_chunk.size()) <= cr.nbytes) {
                     KEEL_TRY_ASSIGN(const u64 foff, st.sb.to_file_offset(cr.chunk_addr));
-                    KEEL_TRY(st.store->write_at(foff, encoded_chunk.as_ref()));
+                    KEEL_TRY(st.store->write_at(foff, encoded_chunk));
                     cr.nbytes = as<u64>(encoded_chunk.size());
                     cr.filter_mask = fmask;
                 } else {
                     KEEL_TRY_ASSIGN(const Addr new_caddr, st.alloc_space(as<u64>(encoded_chunk.size())));
                     KEEL_TRY_ASSIGN(const u64 foff, st.sb.to_file_offset(new_caddr));
-                    KEEL_TRY(st.store->write_at(foff, encoded_chunk.as_ref()));
+                    KEEL_TRY(st.store->write_at(foff, encoded_chunk));
                     cr.chunk_addr = new_caddr;
                     cr.nbytes = as<u64>(encoded_chunk.size());
                     cr.filter_mask = fmask;
@@ -968,7 +1214,7 @@ Error write_dataset_selection(FileState& st, Addr dset_addr, const Datatype& mem
             } else {
                 KEEL_TRY_ASSIGN(const Addr new_caddr, st.alloc_space(as<u64>(encoded_chunk.size())));
                 KEEL_TRY_ASSIGN(const u64 foff, st.sb.to_file_offset(new_caddr));
-                KEEL_TRY(st.store->write_at(foff, encoded_chunk.as_ref()));
+                KEEL_TRY(st.store->write_at(foff, encoded_chunk));
 
                 ChunkRecord cr(scratch.allocator());
                 cr.elem_offset = tc.elem_offset.clone(scratch.allocator());
@@ -981,7 +1227,6 @@ Error write_dataset_selection(FileState& st, Addr dset_addr, const Datatype& mem
             }
         }
 
-        const bool is_filt = oh.has_filters && !oh.filters.empty();
         if (oh.layout.version == 4u) {
             if (oh.layout.chunk_index_type == ChunkIndexType::SingleChunk && all_chunks.size() == 1u) {
                 oh.layout.chunk_index_addr = all_chunks[0].chunk_addr;

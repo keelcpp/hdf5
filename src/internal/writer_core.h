@@ -85,6 +85,11 @@ struct RawOhMessage {
                                                          ArrayRef<u64> chunk_dims, u64 uncomp_chunk_bytes,
                                                          bool is_filtered, ArrayRef<ChunkRecord> chunks);
 
+// Writes a Layout v4 Extensible Array (`EAHD` + `EAIB` + `EASB` + `EADB`) over `chunks` returning `EAHD` address.
+[[nodiscard]] Result<Addr> write_extensible_array_chunk_index(FileState& st, ArrayRef<u64> fixed_max_dims,
+                                                              ArrayRef<u64> chunk_dims, u64 uncomp_chunk_bytes,
+                                                              bool is_filtered, ArrayRef<ChunkRecord> chunks);
+
 // Writes a multi-level Layout v4 B-tree v2 (`BTHD` + `BTIN`/`BTLF` type 10 or 11) returning the `BTHD` address.
 [[nodiscard]] Result<Addr> write_btree_v2_chunk_index(FileState& st, ArrayRef<u64> chunk_dims, u64 uncomp_chunk_bytes,
                                                       bool is_filtered, ArrayRef<ChunkRecord> chunks);

@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.21)
-project(keel_hdf5 VERSION 1.1.0 LANGUAGES CXX)
+project(keel_hdf5 VERSION 1.2.0 LANGUAGES CXX)
 
 option(KEEL_HDF5_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in keel_hdf5" ON)
 option(KEEL_HDF5_NO_EXCEPTIONS_RTTI "Compile keel_hdf5 without C++ exceptions and RTTI" OFF)
 option(KEEL_HDF5_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in keel_hdf5" ${PROJECT_IS_TOP_LEVEL})
 option(KEEL_HDF5_BUILD_TESTS "Build keel_hdf5 unit tests and header purity checks" ${PROJECT_IS_TOP_LEVEL})
+option(KEEL_HDF5_BUILD_BENCHMARKS "Build keel_hdf5 streaming and throughput benchmarks" ${PROJECT_IS_TOP_LEVEL})
 option(KEEL_HDF5_UNITY_BUILD "Compile keel_hdf5 with CMake UNITY_BUILD enabled" OFF)
 
 if(NOT TARGET keel::keel)
@@ -21,7 +22,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        957e5604f953a3178a14466bae487d35ca5d6b47
+        GIT_TAG        4083137de49183ec5ba9893490fcb6911f28702d
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -106,10 +107,12 @@ set(KEEL_HDF5_SOURCES
     src/selection_iter.cpp
     src/msg_encode.cpp
     src/index_writer.cpp
+    src/ext_array_writer.cpp
     src/writer_core.cpp
     src/file.cpp
     src/group.cpp
     src/dataset.cpp
+    src/stream_writer.cpp
     src/attribute.cpp
     src/reference.cpp
 )
@@ -277,5 +280,19 @@ if(KEEL_HDF5_BUILD_TESTS)
             "-DSTD_INC_DIRS=${KEEL_STD_INC_JOINED}"
             "-DCMAKE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckHeaderPurity.cmake"
+    )
+endif()
+
+if(KEEL_HDF5_BUILD_BENCHMARKS)
+    add_executable(bench_hdf5_stream benchmarks/bench_hdf5_stream.cpp)
+    target_link_libraries(bench_hdf5_stream PRIVATE keel::hdf5)
+    keel_enforce_guidelines(bench_hdf5_stream
+        SCOPE ALL
+        BAN_STL ON
+        BAN_RAW_INTS ALL
+        BAN_RAW_FLOATS ALL
+        ALLOW_STDEXCEPT OFF
+        WARNINGS ON
+        WARNINGS_AS_ERRORS ${KEEL_HDF5_WARNINGS_AS_ERRORS}
     )
 endif()

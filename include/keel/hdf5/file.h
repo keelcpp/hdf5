@@ -14,10 +14,12 @@ namespace keel::hdf5 {
 
 namespace detail {
 struct FileState;
+struct DatasetStreamState;
 } // namespace detail
 
 class Group;
 class Dataset;
+class DatasetStreamWriter;
 class CommittedDatatype;
 class File;
 
@@ -116,6 +118,15 @@ public:
 
     [[nodiscard]] Error set_extent(ArrayRef<u64> new_dims);
 
+    // Appends `frame_count` slices along dimension 0 (growing `dims[0]` by `frame_count`).
+    [[nodiscard]] Error append_raw(ByteRef frames_bytes, u64 frame_count = 1u);
+    [[nodiscard]] Error append(const Datatype& mem_type, ByteRef frames_bytes, u64 frame_count = 1u);
+
+    // Opens a deterministic O(1) zero-allocation streaming writer resuming at the current end of dimension 0
+    // (requires Layout v4 `ExtensibleArray` dataset with fixed inner dimensions).
+    [[nodiscard]] Result<DatasetStreamWriter> open_stream_writer(u64 checkpoint_every_chunks = 0u,
+                                                                 u64 prealloc_window_bytes = 0u);
+
     // Attribute operations on this dataset
     [[nodiscard]] Result<Array<String>> list_attributes(IndexField idx_field = IndexField::Name,
                                                         IterOrder order = IterOrder::Increasing,
@@ -135,6 +146,7 @@ public:
 private:
     friend class Group;
     friend class File;
+    friend class DatasetStreamWriter;
 
     Dataset(Arc<detail::FileState> state, Addr obj_addr, DatasetAccessProps dapl) noexcept
         : m_state(keel::move(state)), m_addr(obj_addr), m_dapl(keel::move(dapl)) {}
@@ -179,6 +191,7 @@ public:
 private:
     friend class Group;
     friend class File;
+    friend class DatasetStreamWriter;
 
     CommittedDatatype(Arc<detail::FileState> state, Addr obj_addr) noexcept
         : m_state(keel::move(state)), m_addr(obj_addr) {}
@@ -223,6 +236,9 @@ public:
                                                  const LinkCreateProps& lcpl = {},
                                                  const DatasetCreateProps& dcpl = {},
                                                  const DatasetAccessProps& dapl = {});
+    [[nodiscard]] Result<DatasetStreamWriter> create_stream_dataset(StringRef path, const Datatype& type,
+                                                                    const StreamDatasetSpec& spec,
+                                                                    const LinkCreateProps& lcpl = {});
 
     [[nodiscard]] Result<CommittedDatatype> open_datatype(StringRef path, const LinkAccessProps& lapl = {}) const;
     [[nodiscard]] Result<CommittedDatatype> commit_datatype(StringRef path, const Datatype& type,
@@ -318,6 +334,9 @@ public:
                                                  const LinkCreateProps& lcpl = {},
                                                  const DatasetCreateProps& dcpl = {},
                                                  const DatasetAccessProps& dapl = {});
+    [[nodiscard]] Result<DatasetStreamWriter> create_stream_dataset(StringRef path, const Datatype& type,
+                                                                    const StreamDatasetSpec& spec,
+                                                                    const LinkCreateProps& lcpl = {});
     [[nodiscard]] Result<CommittedDatatype> open_datatype(StringRef path, const LinkAccessProps& lapl = {}) const;
 
     // Reference creation & dereferencing (`H5R.create`, `H5R.dereference`, `H5R.get_region`, `H5R.get_name`, MAT v7.3 `/#refs#`)
@@ -344,6 +363,66 @@ private:
     explicit File(Arc<detail::FileState> state) noexcept : m_state(keel::move(state)) {}
 
     Arc<detail::FileState> m_state;
+};
+
+// Zero-allocation, O(1) worst-case streaming writer for unbounded frame/telemetry datasets backed by a
+// disk-resident HDF5 Layout v4 Extensible Array (`EAHD`/`EAIB`/`EASB`/`EADB`).
+// Multiple `DatasetStreamWriter` instances may be open simultaneously on different datasets of the same `File`.
+class DatasetStreamWriter {
+public:
+    DatasetStreamWriter() noexcept = default;
+    DatasetStreamWriter(DatasetStreamWriter&& other) noexcept;
+    DatasetStreamWriter& operator=(DatasetStreamWriter&& other) noexcept;
+    DatasetStreamWriter(const DatasetStreamWriter&) = delete;
+    DatasetStreamWriter& operator=(const DatasetStreamWriter&) = delete;
+    ~DatasetStreamWriter() noexcept;
+
+    [[nodiscard]] bool is_open() const noexcept;
+    [[nodiscard]] explicit operator bool() const noexcept { return is_open(); }
+
+    [[nodiscard]] Addr dataset_addr() const noexcept;
+    [[nodiscard]] const Datatype& datatype() const noexcept KEEL_LIFETIMEBOUND;
+    [[nodiscard]] ArrayRef<u64> frame_dims() const noexcept KEEL_LIFETIMEBOUND;
+    [[nodiscard]] u64 frames_per_chunk() const noexcept;
+    [[nodiscard]] usize frame_byte_size() const noexcept;
+    [[nodiscard]] u64 frames_written() const noexcept;
+    [[nodiscard]] u64 published_frames() const noexcept;
+    [[nodiscard]] u64 chunks_written() const noexcept;
+    [[nodiscard]] Result<Dataset> dataset() const;
+
+    // Appends `frame_count` frames already encoded in on-disk dataset `Datatype` (`frames_bytes.size() == frame_count * frame_byte_size()`).
+    // Performs 0 heap allocations in steady state (and 0 memory copies when `frames_per_chunk == 1` and unfiltered).
+    [[nodiscard]] Error append_raw(ByteRef frames_bytes, u64 frame_count = 1u);
+
+    // Appends `frame_count` frames converting from `mem_type` to on-disk dataset `Datatype` if needed (0 steady-state allocations).
+    [[nodiscard]] Error append(const Datatype& mem_type, ByteRef frames_bytes, u64 frame_count = 1u);
+
+    // Typed convenience wrapper for contiguous scalar/frame buffers (`u8`, `u16`, `i32`, `f32`, `f64`, `u64`, ...).
+    template <Hdf5Scalar T>
+    [[nodiscard]] Error append_elements(ArrayRef<T> elems, u64 frame_count = 1u) {
+        const ByteRef raw(reinterpret_cast<const u8*>(elems.data()), elems.size() * sizeof(T));
+        const Datatype mtype = Datatype::of<T>();
+        return append(mtype, raw, frame_count);
+    }
+
+    // Publishes all appended frames in crash-atomic SWMR bottom-up order:
+    // `chunk data -> EADB/EASB/EAIB/EAHD -> OHDR Dataspace dims[0] -> Superblock eoa` (without calling OS fsync).
+    [[nodiscard]] Error checkpoint();
+
+    // Performs `checkpoint()` followed by `ReadWriteStore::flush()` (OS file flush).
+    [[nodiscard]] Error flush();
+
+    // Finalizes the stream (flushing any partial tail chunk, `ExtensibleArray`, `OHDR`, and `Superblock`) and detaches.
+    [[nodiscard]] Error close();
+
+private:
+    friend class Group;
+    friend class Dataset;
+    friend class File;
+
+    explicit DatasetStreamWriter(UniquePtr<detail::DatasetStreamState> impl) noexcept;
+
+    UniquePtr<detail::DatasetStreamState> m_impl;
 };
 
 } // namespace keel::hdf5
