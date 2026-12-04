@@ -5,6 +5,12 @@ General-purpose, zero-STL C++20 HDF5 library for the [keel](https://github.com/k
 - Zero STL headers in public headers; `-fno-exceptions -fno-rtti` compatible.
 - No artificial byte or chunk ceilings by default (`0` = bounded only by file size, address space, and allocator; optional sandboxing limits in `FileAccessProps`).
 
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 ## Continuous Streaming (`DatasetStreamWriter`)
 
 `DatasetStreamWriter` writes open-ended streams of **any fixed-size HDF5 `Datatype`** (scalars, multi-channel vectors, `Compound` telemetry records, N-D tensors, images) backed by a disk-resident Layout v4 `ExtensibleArray` (`EAHD`/`EAIB`/`EASB`/`EADB`) in `O(1)` time and `O(1)` RAM with `0` steady-state heap allocations:
