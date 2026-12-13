@@ -393,7 +393,7 @@ Error parse_external_files_message(const ByteReader& reader, const Superblock& s
     if (ver != 1u) return Error{ErrorCode::NotSupported, 0};
     KEEL_TRY(cur.skip(3u));
     KEEL_TRY_ASSIGN(const u16 slots_alloc, cur.read_le16());
-    (void)slots_alloc;
+    keel::unused(slots_alloc);
     KEEL_TRY_ASSIGN(const u16 slots_used, cur.read_le16());
     KEEL_TRY_ASSIGN(const Addr heap_addr, cur.read_addr(sb.sizeof_addr));
 
@@ -663,9 +663,9 @@ Error scan_object_header_messages(const ByteReader& reader, const Superblock& sb
     if (ver != 1u) return Error{ErrorCode::InvalidData, 0};
     KEEL_TRY(hcur.skip(1u)); // reserved
     KEEL_TRY_ASSIGN(const u16 total_msgs, hcur.read_le16());
-    (void)total_msgs;
+    keel::unused(total_msgs);
     KEEL_TRY_ASSIGN(const u32 ref_cnt, hcur.read_le32());
-    (void)ref_cnt;
+    keel::unused(ref_cnt);
     KEEL_TRY_ASSIGN(const u32 chunk0_sz, hcur.read_le32());
     const u64 rsize = reader.size();
     if (file_off + 16u > rsize || as<u64>(chunk0_sz) > rsize - (file_off + 16u)) {

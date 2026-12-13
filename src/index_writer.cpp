@@ -598,7 +598,7 @@ Result<Array<u8>> encode_vlen_strings_to_gcol(FileState& st, ArrayRef<StringRef>
 
     for (usize i = 0u; i < strings.size(); ++i) {
         const StringRef s = strings[i];
-        (void)vlen_str_dt;
+        keel::unused(vlen_str_dt);
         KEEL_TRY_ASSIGN(const auto gobj,
                         st.alloc_gcol_object(ByteRef(reinterpret_cast<const u8*>(s.data()), s.size())));
         bb.write_le32(saturate<u32>(s.size()));

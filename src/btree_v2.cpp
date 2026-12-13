@@ -198,10 +198,8 @@ Error iterate_btree_v2(const ByteReader& reader, const Superblock& sb, const BTr
     ArenaTemp scratch = get_scratch(a);
     KEEL_TRY_ASSIGN(auto geoms, compute_level_geometries(hdr, sb.sizeof_addr, scratch.allocator()));
     auto dummy_cmp = [](ByteRef) noexcept -> i32 { return 0; };
-    KEEL_TRY_ASSIGN(const bool done,
-                    traverse_bt2_node(reader, sb, hdr, geoms.as_ref(), hdr.root_node_addr, hdr.num_records_in_root,
-                                      hdr.depth, max_depth + 2u, false, dummy_cmp, on_record, a));
-    (void)done;
+    KEEL_TRY(traverse_bt2_node(reader, sb, hdr, geoms.as_ref(), hdr.root_node_addr, hdr.num_records_in_root,
+                               hdr.depth, max_depth + 2u, false, dummy_cmp, on_record, a));
     return Error::ok();
 }
 
@@ -215,10 +213,8 @@ Error search_btree_v2(const ByteReader& reader, const Superblock& sb, const BTre
     Allocator* a = resolve_alloc(alloc);
     ArenaTemp scratch = get_scratch(a);
     KEEL_TRY_ASSIGN(auto geoms, compute_level_geometries(hdr, sb.sizeof_addr, scratch.allocator()));
-    KEEL_TRY_ASSIGN(const bool done,
-                    traverse_bt2_node(reader, sb, hdr, geoms.as_ref(), hdr.root_node_addr, hdr.num_records_in_root,
-                                      hdr.depth, max_depth + 2u, true, cmp_record, on_candidate, a));
-    (void)done;
+    KEEL_TRY(traverse_bt2_node(reader, sb, hdr, geoms.as_ref(), hdr.root_node_addr, hdr.num_records_in_root,
+                               hdr.depth, max_depth + 2u, true, cmp_record, on_candidate, a));
     return Error::ok();
 }
 

@@ -92,7 +92,7 @@ struct DatasetStreamState {
           filter_ws(state->alloc), slab_buf(state->alloc), tile_buf(state->alloc), tail_tile_addrs(state->alloc),
           tail_tile_alloc_bytes(state->alloc), conv_buf(state->alloc), ohdr_c0(state->alloc) {}
 
-    ~DatasetStreamState() noexcept { (void)close(); }
+    ~DatasetStreamState() noexcept { keel::discard(close()); }
 
     [[nodiscard]] u64 total_records() const noexcept {
         return full_slabs_written * records_per_chunk + accum_records;

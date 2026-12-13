@@ -692,7 +692,7 @@ void test_stream_writer_zero_alloc_hot_loop() {
     // Warm thread-local scratch arena once before counting heap allocations
     {
         keel::ArenaTemp warm = keel::get_scratch();
-        (void)warm;
+        keel::unused(warm);
     }
 
     CountingAllocCtx actx{keel::default_allocator(), 0u, 0u};
@@ -1214,7 +1214,7 @@ int main(int argc, char** argv) {
     if (argc > 2 && argv[2] != nullptr) {
         m2_dir = keel::StringRef(argv[2]);
     }
-    (void)keel::fs_create_dirs(out_dir);
+    keel::discard(keel::fs_create_dirs(out_dir));
 
     test_in_memory_roundtrip_and_continuation_spill();
     test_earliest_v0_and_userblock(out_dir);

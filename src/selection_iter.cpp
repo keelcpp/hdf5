@@ -64,7 +64,7 @@ void emit_box_runs(const HyperBox& box, ArrayRef<i64> off, ArrayRef<u64> dim_str
     SmallArray<u64, 4> cur(scratch_alloc);
     cur.resize(r);
     for (usize d = 0u; d < r; ++d) {
-        (void)apply_sel_offset(box.lo[d], off, d, cur[d]);
+        keel::discard(apply_sel_offset(box.lo[d], off, d, cur[d]));
     }
 
     for (u64 it = 0u; it < outer_iters; ++it) {
@@ -79,9 +79,9 @@ void emit_box_runs(const HyperBox& box, ArrayRef<i64> off, ArrayRef<u64> dim_str
                 const usize d = rev - 1u;
                 ++cur[d];
                 u64 hi_shifted = 0u;
-                (void)apply_sel_offset(box.hi[d], off, d, hi_shifted);
+                keel::discard(apply_sel_offset(box.hi[d], off, d, hi_shifted));
                 if (cur[d] < hi_shifted) break;
-                (void)apply_sel_offset(box.lo[d], off, d, cur[d]);
+                keel::discard(apply_sel_offset(box.lo[d], off, d, cur[d]));
             }
         }
     }
@@ -108,7 +108,7 @@ void scatter_into_mem_runs(ArrayRef<LinearRun> mem_runs, usize& run_hint, u64 or
     // Locate starting run using prefix cursor or linear walk if rewound
     u64 run_ord_prefix = 0u;
     usize r_idx = 0u;
-    (void)run_hint;
+    keel::unused(run_hint);
     while (r_idx < mem_runs.size() && run_ord_prefix + mem_runs[r_idx].count <= cur_ord) {
         run_ord_prefix += mem_runs[r_idx].count;
         ++r_idx;
@@ -679,7 +679,7 @@ Error read_dataset_selection(const ByteReader& reader, const Superblock& sb, con
             for (usize d = 0u; d < rank; ++d) {
                 if (fsel.kind() == SelectionKind::All) {
                     u64 st0 = 0u;
-                    (void)apply_sel_offset(0u, fsel.offset(), d, st0);
+                    keel::discard(apply_sel_offset(0u, fsel.offset(), d, st0));
                     hs_start[d] = st0;
                     hs_stride[d] = 1u;
                     hs_count[d] = fdims[d];
@@ -687,7 +687,7 @@ Error read_dataset_selection(const ByteReader& reader, const Superblock& sb, con
                 } else {
                     const Hyperslab& r = fsel.regular_hyperslab();
                     u64 st0 = 0u;
-                    (void)apply_sel_offset(r.start[d], fsel.offset(), d, st0);
+                    keel::discard(apply_sel_offset(r.start[d], fsel.offset(), d, st0));
                     hs_start[d] = st0;
                     hs_stride[d] = r.stride[d];
                     hs_count[d] = r.count[d];

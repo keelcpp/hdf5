@@ -64,7 +64,7 @@ Result<Superblock> read_superblock(const ByteReader& reader) {
 
         const usize scratch_pos = cur.pos();
         KEEL_TRY_ASSIGN(const ByteRef scratch, cur.read_bytes(16u));
-        (void)scratch_pos;
+        keel::unused(scratch_pos);
         if (cache_type == 1u && as<usize>(sb.sizeof_addr) * 2u <= 16u) {
             BinaryCursor sc(scratch);
             KEEL_TRY_ASSIGN(sb.root_btree_addr, sc.read_addr(sb.sizeof_addr));

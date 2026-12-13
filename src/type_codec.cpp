@@ -367,7 +367,7 @@ Result<Datatype> decode_datatype(BinaryCursor& cur, u8 sizeof_addr, usize depth,
             if (ver == 4u && cur.remaining() >= 2u) {
                 // HDF5 1.12+ v4 reference carries 2-byte version/type info if extended
             }
-            (void)sizeof_addr;
+            keel::unused(sizeof_addr);
             return dt;
         }
         case TypeClass::Enum: {

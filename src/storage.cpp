@@ -65,7 +65,7 @@ FileStore::FileStore(FileStore&& other) noexcept
 
 FileStore& FileStore::operator=(FileStore&& other) noexcept {
     if (this != &other) {
-        (void)m_file.close();
+        keel::discard(m_file.close());
         m_file = keel::move(other.m_file);
         m_size = other.m_size;
         m_writable = other.m_writable;

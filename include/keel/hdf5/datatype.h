@@ -140,13 +140,12 @@ struct Datatype {
     [[nodiscard]] static Datatype float64(Endian e = native_endian(), Allocator* alloc = nullptr) noexcept;
 
     template <Hdf5Scalar T>
-    [[nodiscard]] static Datatype of(Endian e = native_endian(), Allocator* alloc = nullptr) noexcept {
+    [[nodiscard]] static Datatype of([[maybe_unused]] Endian e = native_endian(),
+                                   Allocator* alloc = nullptr) noexcept {
         using U = RemoveCv<T>;
         if constexpr (IsSame<U, i8>) {
-            (void)e;
             return int8(alloc);
         } else if constexpr (IsSame<U, u8>) {
-            (void)e;
             return uint8(alloc);
         } else if constexpr (IsSame<U, i16>) {
             return int16(e, alloc);

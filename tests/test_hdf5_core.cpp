@@ -82,7 +82,7 @@ void test_storage_and_binary_io() {
     CHECK(tf.is_ok());
     if (tf.is_ok()) {
         const keel::String path = tf.value().path.clone();
-        (void)tf.value().file.close();
+        keel::discard(tf.value().file.close());
 
         auto fs_excl = keel::hdf5::FileStore::create(path.as_ref(), keel::hdf5::CreateMode::Exclusive);
         CHECK(fs_excl.is_err() && fs_excl.error().code == keel::ErrorCode::AlreadyExists);
@@ -97,7 +97,7 @@ void test_storage_and_binary_io() {
             CHECK(dr.is_ok() && *dr == 6u && keel::mem_eq(disk_out, kPayload, 6u));
             CHECK(fs->close().is_ok());
         }
-        (void)keel::fs_remove(path.as_ref());
+        keel::discard(keel::fs_remove(path.as_ref()));
     }
 
     // BinaryBuilder & BinaryCursor variable-width address / length round-trip

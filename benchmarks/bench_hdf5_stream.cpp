@@ -68,16 +68,16 @@ void run_stream_case(keel::StringRef label, keel::StringRef file_path, keel::u64
         const keel::u64 ts = 1700000000000000000ULL + n * 10000000ULL;
 
         const keel::u64 t0 = keel::monotonic_ns();
-        (void)w_img->append_raw(frame_ref, 1u);
-        (void)w_ts->append_elements<keel::u64>(keel::ArrayRef<const keel::u64>(&ts, 1u), 1u);
+        keel::discard(w_img->append_raw(frame_ref, 1u));
+        keel::discard(w_ts->append_elements<keel::u64>(keel::ArrayRef<const keel::u64>(&ts, 1u), 1u));
         const keel::u64 t1 = keel::monotonic_ns();
         lat_ns[keel::as<keel::usize>(n)] = t1 - t0;
     }
 
-    (void)w_img->close();
-    (void)w_ts->close();
+    keel::discard(w_img->close());
+    keel::discard(w_ts->close());
     const keel::u64 file_bytes = f.info().eoa;
-    (void)f.close();
+    keel::discard(f.close());
     const keel::u64 t_total_end = keel::monotonic_ns();
 
     keel::sort(lat_ns.as_mut_ref());
@@ -97,7 +97,7 @@ void run_stream_case(keel::StringRef label, keel::StringRef file_path, keel::u64
         "[{}] {} frames (1024x1024x16b = {:.1f} MiB -> {:.1f} MiB on disk): {:.1f} fps ({:.1f} MiB/s) | frame latency p50={:.3f} ms, p99={:.3f} ms, max={:.3f} ms",
         label, frame_count, total_raw_mib, disk_mib, fps, mib_per_s, p50_ms, p99_ms, max_ms);
 
-    (void)keel::fs_remove(file_path);
+    keel::discard(keel::fs_remove(file_path));
 }
 
 } // namespace
@@ -116,7 +116,7 @@ int main(int argc, char** argv) {
     auto td = keel::fs_temp_dir();
     const keel::PathBuf dir = td.is_ok() ? keel::path_join_buf(td->as_ref(), "keel_hdf5_bench")
                                          : keel::PathBuf::from(".");
-    (void)keel::fs_create_dirs(dir.as_ref());
+    keel::discard(keel::fs_create_dirs(dir.as_ref()));
 
     const keel::PathBuf p_raw = keel::path_join_buf(dir.as_ref(), "stream_raw.h5");
     const keel::PathBuf p_lz4 = keel::path_join_buf(dir.as_ref(), "stream_shuffle_lz4.h5");
@@ -124,6 +124,6 @@ int main(int argc, char** argv) {
     run_stream_case("Uncompressed Raw", p_raw.as_ref(), nframes, false);
     run_stream_case("Shuffle + LZ4   ", p_lz4.as_ref(), nframes, true);
 
-    (void)keel::fs_remove_all(dir.as_ref());
+    keel::discard(keel::fs_remove_all(dir.as_ref()));
     return 0;
 }

@@ -49,11 +49,11 @@ struct FileState {
 
     ~FileState() noexcept {
         if (can_write()) {
-            (void)flush_superblock();
+            keel::discard(flush_superblock());
             if (preallocated_until > sb.eoa) {
-                (void)store->truncate(sb.eoa);
+                keel::discard(store->truncate(sb.eoa));
             }
-            (void)store->flush();
+            keel::discard(store->flush());
         }
     }
 

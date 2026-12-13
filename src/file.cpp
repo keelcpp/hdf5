@@ -396,7 +396,7 @@ Result<Optional<DecodedAttribute>> FileState::find_attribute(Addr obj_addr, Stri
 // File Implementation
 // ============================================================================
 
-File::~File() noexcept { (void)close(); }
+File::~File() noexcept { keel::discard(close()); }
 
 Optional<u64> File::detect_signature(const ByteReader& reader) noexcept {
     const u64 file_sz = reader.size();
@@ -687,7 +687,7 @@ Error File::close() {
     if (m_state && is_writable()) {
         err = flush();
         if (err.is_ok() && m_state->active_streams.empty() && m_state->preallocated_until > m_state->sb.eoa) {
-            (void)m_state->store->truncate(m_state->sb.eoa);
+            keel::discard(m_state->store->truncate(m_state->sb.eoa));
             m_state->preallocated_until = m_state->sb.eoa;
         }
     }

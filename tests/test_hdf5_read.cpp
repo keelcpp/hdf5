@@ -525,7 +525,7 @@ void verify_matlab_m2_corpus_and_fuzz(keel::StringRef dir) {
             const keel::ByteRef slice(orig->data(), trunc_len);
             auto fz = File::open_bytes(slice);
             if (fz.is_ok()) {
-                (void)fz->root().list_links();
+                keel::discard(fz->root().list_links());
             }
         }
         // Single-byte corruptions across 60 offsets
@@ -541,7 +541,7 @@ void verify_matlab_m2_corpus_and_fuzz(keel::StringRef dir) {
                 if (lnks.is_ok()) {
                     for (keel::usize i = 0u; i < lnks->size(); ++i) {
                         auto ds = fz->open_dataset((*lnks)[i].name.as_ref());
-                        if (ds.is_ok()) (void)ds->read_all_raw();
+                        if (ds.is_ok()) keel::discard(ds->read_all_raw());
                     }
                 }
             }

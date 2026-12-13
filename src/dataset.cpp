@@ -427,7 +427,7 @@ Error Dataset::delete_attribute(StringRef attr_name) {
 
 Error Dataset::write(const Datatype& mem_type, const Dataspace& mem_space, const Dataspace& file_space, ByteRef in_buf,
                      const DatasetTransferProps& dxpl) {
-    (void)dxpl;
+    keel::unused(dxpl);
     if (!is_valid()) return Error{ErrorCode::InvalidArgument, 0};
     return detail::write_dataset_selection(*m_state, m_addr, mem_type, mem_space, file_space, in_buf);
 }
