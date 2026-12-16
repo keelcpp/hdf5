@@ -303,18 +303,18 @@ public:
                                            const FileAccessProps& fapl = {}, Allocator* alloc = nullptr);
     [[nodiscard]] static Result<File> open_reader(const ByteReader& reader, const FileAccessProps& fapl = {},
                                                   Allocator* alloc = nullptr);
-    [[nodiscard]] static Result<File> open_owned_reader(UniquePtr<ByteReader> reader, const FileAccessProps& fapl = {},
+    [[nodiscard]] static Result<File> open_owned_reader(SmallPtr<ByteReader> reader, const FileAccessProps& fapl = {},
                                                         Allocator* alloc = nullptr);
     [[nodiscard]] static Result<File> open_bytes(ByteRef bytes, const FileAccessProps& fapl = {},
                                                  Allocator* alloc = nullptr);
-    [[nodiscard]] static Result<File> open_store(UniquePtr<ReadWriteStore> store, OpenMode mode = OpenMode::ReadOnly,
+    [[nodiscard]] static Result<File> open_store(SmallPtr<ReadWriteStore> store, OpenMode mode = OpenMode::ReadOnly,
                                                  const FileAccessProps& fapl = {}, Allocator* alloc = nullptr);
 
     // Create new HDF5 files / in-memory stores
     [[nodiscard]] static Result<File> create(StringRef path, CreateMode mode = CreateMode::Truncate,
                                              const FileCreateProps& fcpl = {}, const FileAccessProps& fapl = {},
                                              Allocator* alloc = nullptr);
-    [[nodiscard]] static Result<File> create_in_store(UniquePtr<ReadWriteStore> store, const FileCreateProps& fcpl = {},
+    [[nodiscard]] static Result<File> create_in_store(SmallPtr<ReadWriteStore> store, const FileCreateProps& fcpl = {},
                                                       const FileAccessProps& fapl = {}, Allocator* alloc = nullptr);
 
     [[nodiscard]] bool is_open() const noexcept { return static_cast<bool>(m_state); }

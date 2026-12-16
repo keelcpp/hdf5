@@ -1200,6 +1200,78 @@ void test_stream_writer_general_nd_tiled_and_compound() {
     }
 }
 
+class RefArrayStore final : public keel::hdf5::ReadWriteStore {
+public:
+    explicit RefArrayStore(keel::Array<keel::u8>& out) noexcept : m_out(&out) {}
+
+    [[nodiscard]] keel::u64 size() const noexcept override { return keel::as<keel::u64>(m_out->size()); }
+
+    [[nodiscard]] keel::Result<keel::usize> read_at(keel::u64 offset, keel::MutByteRef dst) const noexcept override {
+        if (dst.empty() || offset >= size()) return keel::usize{0};
+        const keel::usize off = keel::as<keel::usize>(offset);
+        const keel::usize avail = m_out->size() - off;
+        const keel::usize n = (dst.size() < avail) ? dst.size() : avail;
+        keel::mem_copy(dst.data(), m_out->data() + off, n);
+        return n;
+    }
+
+    [[nodiscard]] bool is_writable() const noexcept override { return true; }
+
+    [[nodiscard]] keel::Error write_at(keel::u64 offset, keel::ByteRef src) noexcept override {
+        if (src.empty()) return keel::Error::ok();
+        const keel::usize end_pos = keel::as<keel::usize>(offset) + src.size();
+        if (end_pos > m_out->size()) m_out->resize(end_pos, 0u);
+        keel::mem_copy(m_out->data() + keel::as<keel::usize>(offset), src.data(), src.size());
+        return keel::Error::ok();
+    }
+
+    [[nodiscard]] keel::Error truncate(keel::u64 new_size) noexcept override {
+        m_out->resize(keel::as<keel::usize>(new_size), 0u);
+        return keel::Error::ok();
+    }
+
+    [[nodiscard]] keel::Error flush() noexcept override { return keel::Error::ok(); }
+
+private:
+    keel::Array<keel::u8>* m_out = nullptr;
+};
+
+void test_inline_small_ptr_store_and_reader() {
+    using namespace keel::hdf5;
+
+    keel::Array<keel::u8> encoded;
+    {
+        auto store = keel::SmallPtr<ReadWriteStore>::make<RefArrayStore>(encoded);
+        CHECK(store.is_inline());
+        auto fc = File::create_in_store(keel::move(store));
+        CHECK(fc.is_ok());
+        File f = keel::move(fc.value());
+
+        const keel::u64 dims[1] = {4u};
+        auto sp = Dataspace::simple(keel::ArrayRef<const keel::u64>(dims, 1u));
+        CHECK(sp.is_ok());
+        auto ds = f.create_dataset("/vec", Datatype::int32(), *sp);
+        CHECK(ds.is_ok());
+        const keel::i32 vals[4] = {10, 20, 30, 40};
+        CHECK(ds->write_all(Datatype::int32(), keel::ByteRef(reinterpret_cast<const keel::u8*>(vals), sizeof(vals)))
+                  .is_ok());
+        CHECK(f.close().is_ok());
+    }
+    CHECK(!encoded.empty());
+
+    // Open via inline FixedPtr<MemoryReader> implicitly converted to SmallPtr<ByteReader>
+    auto ro = File::open_owned_reader(keel::make_fixed<keel::MemoryReader>(encoded.as_ref()));
+    CHECK(ro.is_ok());
+    auto ds_ro = ro->open_dataset("/vec");
+    CHECK(ds_ro.is_ok());
+    auto bytes = ds_ro->read_all(Datatype::int32());
+    CHECK(bytes.is_ok() && bytes->size() == 16u);
+    if (bytes.is_ok() && bytes->size() == 16u) {
+        const auto* got = reinterpret_cast<const keel::i32*>(bytes->data());
+        CHECK(got[0] == 10 && got[1] == 20 && got[2] == 30 && got[3] == 40);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1225,6 +1297,7 @@ int main(int argc, char** argv) {
     test_extensible_array_50k_chunks_paged_tiers();
     test_multistream_crash_checkpoint_and_resume(out_dir);
     test_stream_writer_general_nd_tiled_and_compound();
+    test_inline_small_ptr_store_and_reader();
 
     if (g_failures != 0) {
         keel::println("test_hdf5_write FAILED with {} error(s).", g_failures);

@@ -419,7 +419,7 @@ Optional<u64> File::detect_signature(ByteRef bytes) noexcept {
     return detect_signature(mr);
 }
 
-Result<File> File::open_store(UniquePtr<ReadWriteStore> store, OpenMode mode, const FileAccessProps& fapl,
+Result<File> File::open_store(SmallPtr<ReadWriteStore> store, OpenMode mode, const FileAccessProps& fapl,
                               Allocator* alloc) {
     if (!store) return Error{ErrorCode::InvalidArgument, 0};
     if (mode == OpenMode::ReadWrite && !store->is_writable()) {
@@ -433,16 +433,15 @@ Result<File> File::open_store(UniquePtr<ReadWriteStore> store, OpenMode mode, co
     st->fapl = fapl;
     st->active_prealloc_window = fapl.prealloc_window_bytes;
     st->sb = sb;
-    st->store = store.get();
     st->owned_store = keel::move(store);
+    st->store = st->owned_store.get();
     return File(keel::move(st));
 }
 
 Result<File> File::open(StringRef path, OpenMode mode, const FileAccessProps& fapl, Allocator* alloc) {
     Allocator* a = detail::resolve_alloc(alloc);
     KEEL_TRY_ASSIGN(FileStore fs, FileStore::open(path, mode));
-    UniquePtr<ReadWriteStore> ptr = make_unique_in<FileStore>(a, keel::move(fs));
-    return open_store(keel::move(ptr), mode, fapl, a);
+    return open_store(SmallPtr<ReadWriteStore>::make_in<FileStore>(a, keel::move(fs)), mode, fapl, a);
 }
 
 Result<File> File::open_reader(const ByteReader& reader, const FileAccessProps& fapl, Allocator* alloc) {
@@ -458,7 +457,7 @@ Result<File> File::open_reader(const ByteReader& reader, const FileAccessProps& 
     return File(keel::move(st));
 }
 
-Result<File> File::open_owned_reader(UniquePtr<ByteReader> reader, const FileAccessProps& fapl, Allocator* alloc) {
+Result<File> File::open_owned_reader(SmallPtr<ByteReader> reader, const FileAccessProps& fapl, Allocator* alloc) {
     if (!reader) return Error{ErrorCode::InvalidArgument, 0};
     Allocator* a = detail::resolve_alloc(alloc);
     KEEL_TRY_ASSIGN(detail::Superblock sb, detail::read_superblock(*reader));
@@ -478,11 +477,10 @@ Result<File> File::open_bytes(ByteRef bytes, const FileAccessProps& fapl, Alloca
     Array<u8> copy(a);
     copy.resize(bytes.size());
     if (!bytes.empty()) mem_copy(copy.data(), bytes.data(), bytes.size());
-    UniquePtr<ReadWriteStore> ms = make_unique_in<MemoryStore>(a, keel::move(copy));
-    return open_store(keel::move(ms), OpenMode::ReadOnly, fapl, a);
+    return open_store(SmallPtr<ReadWriteStore>::make_in<MemoryStore>(a, keel::move(copy)), OpenMode::ReadOnly, fapl, a);
 }
 
-Result<File> File::create_in_store(UniquePtr<ReadWriteStore> store, const FileCreateProps& fcpl,
+Result<File> File::create_in_store(SmallPtr<ReadWriteStore> store, const FileCreateProps& fcpl,
                                    const FileAccessProps& fapl, Allocator* alloc) {
     if (!store) return Error{ErrorCode::InvalidArgument, 0};
     if (!store->is_writable()) return Error{ErrorCode::PermissionDenied, 0};
@@ -513,8 +511,8 @@ Result<File> File::create_in_store(UniquePtr<ReadWriteStore> store, const FileCr
     st->mode = OpenMode::ReadWrite;
     st->fapl = fapl;
     st->active_prealloc_window = fapl.prealloc_window_bytes;
-    st->store = store.get();
     st->owned_store = keel::move(store);
+    st->store = st->owned_store.get();
 
     detail::Superblock& sb = st->sb;
     sb.signature_offset = fcpl.userblock_size;
@@ -571,8 +569,7 @@ Result<File> File::create(StringRef path, CreateMode mode, const FileCreateProps
                           Allocator* alloc) {
     Allocator* a = detail::resolve_alloc(alloc);
     KEEL_TRY_ASSIGN(FileStore fs, FileStore::create(path, mode));
-    UniquePtr<ReadWriteStore> ptr = make_unique_in<FileStore>(a, keel::move(fs));
-    return create_in_store(keel::move(ptr), fcpl, fapl, a);
+    return create_in_store(SmallPtr<ReadWriteStore>::make_in<FileStore>(a, keel::move(fs)), fcpl, fapl, a);
 }
 
 bool File::is_writable() const noexcept { return m_state && m_state->mode == OpenMode::ReadWrite; }

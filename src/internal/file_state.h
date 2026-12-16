@@ -25,8 +25,8 @@ struct FileState {
     // 1. Owned ReadWriteStore (`m_owned_store`)
     // 2. Owned ByteReader (`m_owned_reader`) + `m_readonly_adapter`
     // 3. Borrowed `const ByteReader*` + `m_readonly_adapter`
-    UniquePtr<ReadWriteStore> owned_store;
-    UniquePtr<ByteReader> owned_reader;
+    SmallPtr<ReadWriteStore> owned_store;
+    SmallPtr<ByteReader> owned_reader;
     ReadOnlyStore readonly_adapter;
     ReadWriteStore* store = nullptr;
 
@@ -44,8 +44,8 @@ struct FileState {
     Array<ErrorEntry> errors;
 
     explicit FileState(Allocator* a) noexcept
-        : alloc(resolve_alloc(a)), gcol_cache(resolve_alloc(a)), active_streams(resolve_alloc(a)),
-          errors(resolve_alloc(a)) {}
+        : alloc(resolve_alloc(a)), owned_store(resolve_alloc(a)), owned_reader(resolve_alloc(a)),
+          gcol_cache(resolve_alloc(a)), active_streams(resolve_alloc(a)), errors(resolve_alloc(a)) {}
 
     ~FileState() noexcept {
         if (can_write()) {
