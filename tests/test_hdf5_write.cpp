@@ -1260,7 +1260,7 @@ void test_inline_small_ptr_store_and_reader() {
     CHECK(!encoded.empty());
 
     // Open via inline FixedPtr<MemoryReader> implicitly converted to SmallPtr<ByteReader>
-    auto ro = File::open_owned_reader(keel::make_fixed<keel::MemoryReader>(encoded.as_ref()));
+    auto ro = File::open_owned_reader(keel::make_fixed_ptr<keel::MemoryReader>(encoded.as_ref()));
     CHECK(ro.is_ok());
     auto ds_ro = ro->open_dataset("/vec");
     CHECK(ds_ro.is_ok());
