@@ -22,7 +22,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        18b32d12110f8c8a1584bbe7ca63ce686d0818f1
+        GIT_TAG        a0c99714185134024770a3ae0a7a4775c0bd422d
     )
     FetchContent_MakeAvailable(keel)
 endif()
